@@ -1580,7 +1580,11 @@ async function calendarRows(start,end,calendar){
     Math.min(20000,remaining),remaining<=20000?'BUDGET':'CALENDAR_TIMEOUT');
   assert(Array.isArray(rows),'CALENDAR_PERMISSION');
   // Defend even if a bridge returns events outside its requested calendar.
-  return rows.filter(e=>e&&e.calendar&&e.calendar.identifier===calendar.identifier);
+  const calendarId=calendar.identifier;
+  return rows.filter(ev=>{
+    const eventCalendar=ev?.calendar;
+    return eventCalendar&&eventCalendar.identifier===calendarId;
+  });
 }
 function assertNonRecurring(rows){
   const ids=new Map(),logical=new Map();
@@ -1653,16 +1657,20 @@ function eventRecord(ev,owner,byNative=null) {
 function isStandaloneEvent(ev){
   return !ev.isAllDay&&!ev.isDetached&&!ev.hasRecurrenceRules&&!ev.recurrenceRules?.length;
 }
+function courseScanRange(anchor,events){
+  let lo=Date.parse(anchor+'T00:00:00+08:00')-30*DAY,hi=lo+500*DAY;
+  for(const e of events){lo=Math.min(lo,Date.parse(e.start)-DAY);hi=Math.max(hi,Date.parse(e.end)+DAY);}
+  assert(Number.isFinite(lo)&&Number.isFinite(hi)&&hi-lo<4*366*DAY,'SCAN_RANGE');
+  return {lo,hi};
+}
 class CalendarAdapter {
   constructor(calendar,owner,store,budget=()=>store.check(),state=null){
     this.calendar=calendar;this.owner=owner;this.store=store;this.budget=budget;
     this.byNative=storedEventIndex(state);this.hasMarkerWrites=false;this.verifiedWindows=new Map();
   }
-  async scan(anchor,events=[],{reuseWindows=false,refreshWindows=false}={}) {
+  async scan(anchor,events=[],{reuseWindows=false,refreshWindows=false,semesterId=null}={}) {
     // Chunked bounded queries avoid EventKit's multi-year predicate limit.
-    let lo=Date.parse(anchor+'T00:00:00+08:00')-30*DAY,hi=lo+500*DAY;
-    for(const e of events){lo=Math.min(lo,Date.parse(e.start)-DAY);hi=Math.max(hi,Date.parse(e.end)+DAY);}
-    assert(Number.isFinite(lo)&&Number.isFinite(hi)&&hi-lo<4*366*DAY,'SCAN_RANGE');
+    const {lo,hi}=courseScanRange(anchor,events);
     // Unchanged terms can share aligned reads. Post-write checks refresh them
     // before the next term can reuse them. Transactions always use fresh reads.
     if(!reuseWindows)this.verifiedWindows.clear();
@@ -1685,6 +1693,7 @@ class CalendarAdapter {
         if(aligned)this.verifiedWindows.set(start,rows);
       }
       for(const row of rows){
+        if(semesterId!==null&&row.rec.sid!==semesterId)continue;
         const {ev}=row;
         if(aligned&&(+ev.endDate<=lo||+ev.startDate>=hi))continue;
         found.set(occurrenceKey(ev),row);
@@ -2497,12 +2506,18 @@ async function removeMatchedOldCourses(calendar,state,store,sid,budget,{previous
   state.lastLegacyCleanupCount=(state.lastLegacyCleanupCount||0)+count;
   store.write(state);
 }
-async function finishTx(state,store,adapter,budget) {
+async function finishTx(state,store,adapter,budget,recoveryScan=null) {
   const tx=state.tx;
   assert(tx.calendarId==null||tx.calendarId===adapter.calendar.identifier,'BACKUP_FAILED');
   let initialRows=null;
   if(!tx.backupName){
-    initialRows=await adapter.scan(tx.anchor,[...tx.before,...tx.target]);
+    const records=[...tx.before,...tx.target];
+    // Recovered events near an edge can expand the backup's required window.
+    if(recoveryScan){
+      const {lo,hi}=courseScanRange(tx.anchor,records);
+      if(recoveryScan.lo===lo&&recoveryScan.hi===hi)initialRows=recoveryScan.rows;
+    }
+    initialRows??=await adapter.scan(tx.anchor,records);
     const name='同步前快照-'+tx.id+'.json';
     writeVerified(store,name,JSON.stringify({version:1,calendarId:adapter.calendar.identifier,before:tx.before,target:tx.target,visible:initialRows.map(x=>({record:x.rec,notes:x.ev.notes||''})),stamp:tx.stamp},null,2));
     tx.backupName=name;state.lastSyncBackupName=name;store.write(state);
@@ -2535,7 +2550,7 @@ function selectTermIds(info,state,interactive){
 async function verifyUnchangedTerm(adapter,sid,anchor,events){
   const expected=new Map(events.map(event=>[event.id,event]));
   const index=Object.create(null);
-  const rows=(await adapter.scan(anchor,events,{reuseWindows:true})).filter(row=>row.rec.sid===String(sid));
+  const rows=await adapter.scan(anchor,events,{reuseWindows:true,semesterId:String(sid)});
   for(const {ev,rec} of rows){
     const target=expected.get(rec.id);
     if(!target||!sameCalendarCourse(rec,target)||ev.title!==target.title||adapter.byNative.get(ev.identifier)?.id!==rec.id||
@@ -2598,9 +2613,18 @@ async function syncCourses(info,http,state,store,calendar,interactive,stage,budg
       const normalized=expand(raw,sid,anchor);
       if(normalized.studentCode){const studentKey=schoolKey('CourseSync.Local.v1.student');if(Keychain.contains(studentKey))assert(Keychain.get(studentKey)===normalized.studentCode,'ACCOUNT_CHANGED');else Keychain.set(studentKey,normalized.studentCode);}
       let old=state.semesters[sid];
+      let recoveryScan=null;
       if(interrupted&&interrupted.sid===String(sid)){const recovered=new Map([...interrupted.before,...interrupted.target].map(e=>[e.id,e]));old={...(old||{}),events:[...recovered.values()]};}
       // Recover local logical IDs from managed event notes when term index is absent.
-      if(!old){const recovered=(await adapter.scan(anchor,normalized.events)).filter(x=>x.rec.sid===String(sid)).map(x=>x.rec);const by=new Map();for(const e of recovered)by.set(e.id,e);old={events:[...by.values()]};}
+      if(!old){
+        const rows=await adapter.scan(anchor,normalized.events);
+        recoveryScan={...courseScanRange(anchor,normalized.events),rows};
+        const recovered=new Map();
+        for(const {rec} of rows){
+          if(rec.sid===String(sid))recovered.set(rec.id,rec);
+        }
+        old={events:[...recovered.values()]};
+      }
       assert(normalized.events.length||!old.events.length,'EMPTY_SOURCE');
       const p=plan(old.events,normalized.events,uuid);
       // A missing, duplicate or edited event still goes through the repair transaction.
@@ -2620,7 +2644,7 @@ async function syncCourses(info,http,state,store,calendar,interactive,stage,budg
       // Persist the complete target BEFORE touching EventKit. Future resume uses these IDs.
       stage('写入学期 '+sid+' 的日历事件');
       state.tx={id:uuid(),calendarId:calendar.identifier,sid:String(sid),anchor,name,before:old.events,target:p.events,stamp:new Date().toISOString(),skipped:normalized.skipped,changes:{added:p.added.length,removed:p.removed.length,changed:p.changed.length}};
-      store.write(state);await finishTx(state,store,adapter,budget);
+      store.write(state);await finishTx(state,store,adapter,budget,recoveryScan);
       coursesChecked++;
     }catch(error){
       const code=diagnosticCode(error);

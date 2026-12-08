@@ -548,6 +548,20 @@ test('lock loss blocks mutation',async()=>{const e=await env();e.files.delete('/
 test('owned markers parse exactly; foreign markers ignored',async()=>{const e=await env();const ev=e.add(lesson());a.equal(e.m.eventRecord(ev,e.state.owner).id,'lesson-1');a.equal(e.m.eventRecord(ev,'other-owner'),null);});
 test('corrupt owned marker fails closed',async()=>{const e=await env();const ev=e.add(lesson(),{notes:'[NUFE_LOCAL_V1 installation-owner lesson-1]\n{"id":"wrong"}'});a.throws(()=>e.m.eventRecord(ev,e.state.owner),code('MARKER_CORRUPT'));});
 test('adapter never scans personal calendar',async()=>{const e=await env();e.add(lesson());e.add(lesson({id:'foreign'}),{cal:e.other});const rows=await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).scan('2026-09-07',[lesson()]);a.equal(rows.length,1);});
+test('large calendar queries read the selected native calendar identifier only once',async()=>{
+ const e=await env();
+ const id=e.calendar.identifier;
+ const target={...e.calendar},foreign={...e.other};
+ const rec=lesson();
+ const events=Array.from({length:1000},()=>e.add(rec,{cal:target}));
+ const outside=e.add(rec,{cal:foreign});
+ e.Event.getAll=async()=>[...events,outside];
+ let identifierReads=0;
+ const query={get identifier(){identifierReads++;return id;}};
+ const result=await e.m.calendarRows(Date.parse(rec.start),Date.parse(rec.end),query);
+ a.deepEqual(Array.from(result),events);
+ a.equal(identifierReads,1);
+});
 test('series same native ID at different weeks is not collapsed',async()=>{const e=await env();e.add(lesson(),{id:'series'});e.add(lesson(),{id:'series',offset:7*86400000});const rows=await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).scan('2026-09-07',[lesson()]);a.equal(rows.length,2);});
 test('different native IDs sharing logical marker retain both dates for replacement',async()=>{const e=await env();e.add(lesson());e.add(lesson(),{offset:7*86400000});const rows=await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).scan('2026-09-07',[lesson()]);a.equal(rows.length,2);});
 test('unattended identical sync is idempotent',async()=>{const e=await env();e.add(lesson());const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);await e.m.applyTransaction(tx([lesson()],[lesson()]),adapter);await e.m.applyTransaction(tx([lesson()],[lesson()]),adapter);a.equal(e.db.length,1);a.equal(e.requests.length,0);});
@@ -1208,6 +1222,40 @@ test('daily refresh updates managed courses, deduplicates matching imports and p
  // A second entire run must change neither logical nor native event IDs.
  const ids=own.map(x=>x.identifier).sort().join(',');e.notices.length=0;await e.m.run();
  a.equal(managed().map(x=>x.identifier).sort().join(','),ids);a.equal(e.notices.length,0);
+});
+test('first refresh reuses the recovery scan when the course backup has the same date range',async()=>{
+ const e=await env();
+ const rec=lesson({location:'教A101'});
+ const existing=e.add(rec);
+ loggedIn(e,raw([activity({weekIndexes:[1]})]));
+ let reads=0;
+ const getAll=e.Event.getAll;
+ e.Event.getAll=async(...args)=>{reads++;return getAll(...args);};
+ await executeDaily(e);
+ const state=e.store.read();
+ a.equal(state.runStatus,'success');
+ a.equal(state.semesters['161'].index[rec.id],existing.identifier);
+ const backup=JSON.parse(e.files.get(e.store.path(state.lastSyncBackupName)));
+ a.equal(backup.visible[0].record.id,rec.id);
+ a.equal(e.db[0].notes,'');
+ a.equal(reads,13);
+});
+test('course recovery refreshes the backup scan if a recovered event extends its date range',async()=>{
+ const e=await env();
+ const day=86400000,lo=Date.parse('2026-09-07T00:00:00+08:00')-30*day;
+ const early=lesson({id:'early',sid:'160',start:new Date(lo-2*day).toISOString(),
+   end:new Date(lo-day).toISOString()});
+ const overlap=lesson({id:'overlap',start:new Date(lo-day).toISOString(),
+   end:new Date(lo+day).toISOString()});
+ e.add(early);
+ e.add(overlap);
+ loggedIn(e,raw([activity({weekIndexes:[1]})]));
+ await executeDaily(e);
+ const state=e.store.read();
+ a.equal(state.runStatus,'success');
+ const backup=JSON.parse(e.files.get(e.store.path(state.lastSyncBackupName)));
+ a.ok(backup.visible.some(({record})=>record.id===early.id));
+ a.ok(e.db.some(ev=>ev.notes.includes(early.id)));
 });
 test('malformed course source preserves old events while exams still complete',async()=>{
  const e=await env();
