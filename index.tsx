@@ -1032,10 +1032,10 @@ async function syncExams(http,state,store,calendar,progress,now=Date.now(),check
   const end=now+366*DAY;
   const prefix=EXAM_MARKER+state.owner+'] ';
   const courseIndex=storedEventIndex(state);
-  const examKey=(ev,index)=>{
-    const notes=String(ev.notes||'');
-    if(courseIndex.has(ev.identifier)||notes.startsWith('[NUFE_LOCAL_V1 '))return null;
-    const key=notes.startsWith(prefix)?notes:index[ev.identifier];
+  const examKey=(ev,index,notes=ev.notes)=>{
+    const text=String(notes||'');
+    if(courseIndex.has(ev.identifier)||text.startsWith('[NUFE_LOCAL_V1 '))return null;
+    const key=text.startsWith(prefix)?text:index[ev.identifier];
     return typeof key==='string'&&key.startsWith(prefix)?key:null;
   };
   const target=new Map();
@@ -1077,7 +1077,8 @@ async function syncExams(http,state,store,calendar,progress,now=Date.now(),check
   state.lastStage='考试：核对旧标题';
   const index=Object.assign(Object.create(null),state.examIndex);
   await upgradeExamTitles(state,store,calendar,index,prefix,windows,checkpoint,examKey);
-  const keyOf=ev=>examKey(ev,index);
+  const matches=(ev,exam)=>ev.title===exam.title&&+ev.startDate===exam.start&&
+    +ev.endDate===exam.stop&&(ev.location||'')===exam.location;
   const read=async()=>{
     const owned=new Map();
     await readCalendarWindows(windows,async ([start,stop])=>{
@@ -1085,15 +1086,21 @@ async function syncExams(http,state,store,calendar,progress,now=Date.now(),check
       return calendarRows(start,stop,calendar);
     },rows=>{
       for(const ev of rows){
-        const key=keyOf(ev);
+        const notes=ev.notes||'';
+        const key=examKey(ev,index,notes);
         if(key){
           assert(isStandaloneEvent(ev)&&!ev.attendees?.length,'MANAGED_SERIES');
-          owned.set(occurrenceKey(ev),ev);
+          const exam=target.get(key);
+          owned.set(occurrenceKey(ev),{ev,key,notes,matchesTarget:!!exam&&matches(ev,exam)});
         }
       }
     });
     checkpoint();return [...owned.values()];
   };
+  function verify(rows,notesMustBeEmpty=false){
+    assert(rows.length===target.size&&new Set(rows.map(({key})=>key)).size===target.size&&
+      rows.every(row=>row.matchesTarget&&(!notesMustBeEmpty||!row.notes)),'CALENDAR_VERIFY');
+  }
   state.lastStage='考试：读取已有日程';
   const rows=await read();
   if(!rows.length&&!target.size){
@@ -1105,45 +1112,43 @@ async function syncExams(http,state,store,calendar,progress,now=Date.now(),check
     return;
   }
   const current=new Map();
-  for(const ev of rows){
-    const key=keyOf(ev);
-    if(!current.has(key))current.set(key,ev);
+  for(const row of rows){
+    const previous=current.get(row.key);
+    if(!previous||(row.matchesTarget&&!previous.matchesTarget))current.set(row.key,row);
   }
-  const matches=(ev,exam)=>ev.title===exam.title&&+ev.startDate===exam.start&&
-    +ev.endDate===exam.stop&&(ev.location||'')===exam.location;
   state.lastStage='考试：保存日程';
   let saved=false;
   for(const [key,exam] of target){
     const existing=current.get(key);
-    if(existing&&matches(existing,exam)&&!hasRetiredCalendarPin(existing))continue;
+    if(existing?.matchesTarget&&!hasRetiredCalendarPin(existing.ev))continue;
     checkpoint();
-    const ev=existing||new CalendarEvent();
+    const ev=existing?.ev||new CalendarEvent();
     ev.calendar=calendar;ev.title=exam.title;ev.notes=key;restoreCalendarRoom(ev,exam.location);
     ev.isAllDay=false;ev.timeZone='Asia/Shanghai';ev.startDate=new Date(exam.start);ev.endDate=new Date(exam.stop);
     await ev.save();
     saved=true;
   }
   const written=saved?await read():rows;
-  const writtenByKey=groupBy(written,keyOf);
-  for(const [key,exam] of target)assert(writtenByKey.get(key)?.some(ev=>matches(ev,exam)),'CALENDAR_VERIFY');
+  const kept=new Set(),obsolete=[];
+  for(const {ev,key,matchesTarget} of written){
+    if(matchesTarget&&!kept.has(key))kept.add(key);
+    else obsolete.push(ev);
+  }
+  // Confirm every target before deleting even the first obsolete copy.
+  assert(kept.size===target.size,'CALENDAR_VERIFY');
   state.lastStage='考试：核对并清理旧日程';
-  const kept=new Set();
-  let removed=false;
-  for(const ev of written){
-    const key=keyOf(ev),exam=target.get(key);
-    if(exam&&matches(ev,exam)&&!kept.has(key)){kept.add(key);continue;}
+  for(const ev of obsolete){
     checkpoint();
     await ev.remove();
-    removed=true;
     delete index[ev.identifier];
   }
+  const removed=obsolete.length>0;
   const final=removed?await read():written;
-  assert(final.length===target.size&&new Set(final.map(keyOf)).size===target.size&&
-    final.every(ev=>target.has(keyOf(ev))&&matches(ev,target.get(keyOf(ev)))),'CALENDAR_VERIFY');
+  if(removed)verify(final);
   // Persist new mappings before clearing recovery markers. A verified no-op
   // can keep the existing on-disk snapshot until the final refresh result.
-  const mappingsChanged=final.some(ev=>storedIndex[ev.identifier]!==keyOf(ev));
-  for(const ev of final)index[ev.identifier]=keyOf(ev);
+  const mappingsChanged=final.some(({ev,key})=>storedIndex[ev.identifier]!==key);
+  for(const {ev,key} of final)index[ev.identifier]=key;
   state.examIndex=index;
   const exams=[...target.values()].map((exam,idx)=>({
     id:'exam-'+exam.start+'-'+idx,
@@ -1157,20 +1162,16 @@ async function syncExams(http,state,store,calendar,progress,now=Date.now(),check
   if(saved||removed||mappingsChanged||snapshotChanged)store.write(state);
   state.lastStage='考试：清空备注';
   let notesChanged=false;
-  for(const ev of final){
-    if(!ev.notes)continue;
+  for(const {ev,key,notes} of final){
+    if(!notes)continue;
     notesChanged=true;
     checkpoint();
-    const oldId=ev.identifier,key=keyOf(ev);
+    const oldId=ev.identifier;
     ev.notes='';
     await ev.save();
     if(ev.identifier!==oldId){delete index[oldId];index[ev.identifier]=key;store.write(state);}
   }
-  if(notesChanged){
-    const polished=await read();
-    assert(polished.length===target.size&&new Set(polished.map(keyOf)).size===target.size&&
-      polished.every(ev=>!ev.notes&&target.has(keyOf(ev))&&matches(ev,target.get(keyOf(ev)))),'CALENDAR_VERIFY');
-  }
+  if(notesChanged)verify(await read(),true);
 }
 async function fieldsFrom(html,id) {
   // Limit the HTML parser to a document-sized page, never execute or load its resources.

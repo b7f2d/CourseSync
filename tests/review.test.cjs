@@ -601,6 +601,39 @@ test('exam verification limits concurrent reads and stops before writes if any w
  a.equal(inFlight,0);
  a.deepEqual(e.requests,[]);
 });
+
+test('exam refresh keeps an already-correct copy and reads notes once per calendar snapshot',async()=>{
+ const e=await env(),now=Date.parse('2026-11-16T00:00:00Z');
+ const exam={title:'（考试）统计学',start:'2026-11-17T00:00:00.000Z',
+   end:'2026-11-17T02:00:00.000Z',location:'博远楼 JC101'};
+ const old=e.add({...exam,location:'JC102'},{notes:''});
+ const correct=e.add(exam,{notes:''});
+ const key='[COURSESYNC_EXAM '+e.state.owner+'] '+JSON.stringify(['统计学','期末',Date.parse(exam.start)]);
+ e.state.examTitleFormat='prefix';
+ e.state.examIndex={[old.identifier]:key,[correct.identifier]:key};
+ const getAll=e.Event.getAll;
+ let reads=0,notesReads=0;
+ e.Event.getAll=async(...args)=>{
+   reads++;
+   const rows=await getAll(...args);
+   for(const event of rows){
+     let notes=event.notes;
+     Object.defineProperty(event,'notes',{enumerable:true,get(){notesReads++;return notes;},set(value){notes=value;}});
+   }
+   return rows;
+ };
+ const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
+   text:'<table id="exams"><tr data-finished="false"><td><div class="time">2026-11-17 08:00~10:00</div>博远楼 JC101</td><td><div>统计学</div>期末</td><td></td></tr></table>'})};
+ const sync=()=>e.m.syncExams(http,e.state,e.store,e.calendar,()=>{},now);
+ await sync();
+ a.deepEqual(e.db.map(event=>event.identifier),[correct.identifier]);
+ a.deepEqual(e.requests.map(([operation,id])=>[operation,id]),[['remove',old.identifier]]);
+ a.equal(reads,2);
+ a.equal(notesReads,3);
+ await sync();
+ a.equal(reads,3);
+ a.equal(notesReads,4);
+});
 test('series same native ID at different weeks is not collapsed',async()=>{const e=await env();e.add(lesson(),{id:'series'});e.add(lesson(),{id:'series',offset:7*86400000});const rows=await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).scan('2026-09-07',[lesson()]);a.equal(rows.length,2);});
 test('different native IDs sharing logical marker retain both dates for replacement',async()=>{const e=await env();e.add(lesson());e.add(lesson(),{offset:7*86400000});const rows=await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).scan('2026-09-07',[lesson()]);a.equal(rows.length,2);});
 test('unattended identical sync is idempotent',async()=>{const e=await env();e.add(lesson());const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);await e.m.applyTransaction(tx([lesson()],[lesson()]),adapter);await e.m.applyTransaction(tx([lesson()],[lesson()]),adapter);a.equal(e.db.length,1);a.equal(e.requests.length,0);});
