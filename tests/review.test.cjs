@@ -416,6 +416,45 @@ test('exam title migration coalesces indexed ranges without narrowing coverage',
  a.equal(reads.length,11);
 });
 
+test('exam title migration verifies a full batch before marking it complete',async()=>{
+ const e=await env();
+ const now=Date.parse('2026-11-16T00:00:00Z'),hour=3600000;
+ const prefix='[COURSESYNC_EXAM '+e.state.owner+'] ';
+ e.state.examTitleFormat='suffix';
+ e.state.examIndex={};
+ const exams=Array.from({length:220},(_,i)=>{
+   const start=now+(48+i*4)*hour;
+   const name='归档考试 '+i;
+   const event=e.add({title:name+'（考试）',start:new Date(start).toISOString(),
+     end:new Date(start+hour).toISOString(),location:''},{notes:''});
+   e.state.examIndex[event.identifier]=prefix+JSON.stringify([name,'期末',start]);
+   return '<tr data-finished="false"><td><div class="time">'+
+     new Date(start+8*hour).toISOString().slice(0,16).replace('T',' ')+'~'+
+     new Date(start+9*hour).toISOString().slice(11,16)+
+     '</div></td><td><div>'+name+'</div>期末</td><td></td></tr>';
+ });
+ let reads=0;
+ const getAll=e.Event.getAll;
+ e.Event.getAll=async(...args)=>{
+   if(e.state.lastStage==='考试：核对旧标题')reads++;
+   return getAll(...args);
+ };
+ const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
+   text:'<table id="exams">'+exams.join('')+'</table>'})};
+ const sync=()=>e.m.syncExams(http,e.state,e.store,e.calendar,()=>{},now);
+ e.setDropSave(true);
+ await a.rejects(sync,code('CALENDAR_VERIFY'));
+ a.equal(e.state.examTitleFormat,'suffix');
+ a.ok(e.db.every(ev=>ev.title.endsWith('（考试）')));
+ e.setDropSave(false);
+ reads=0;
+ await sync();
+ a.equal(e.state.examTitleFormat,'prefix');
+ a.equal(e.db.length,exams.length);
+ a.ok(e.db.every(ev=>ev.title.startsWith('（考试）')));
+ a.equal(reads,6);
+});
+
 test('cancel school selection leaves credentials and configuration unchanged',async()=>{
   const e=await env({hostEnv:'index'});
   e.sandbox.__nativeRefreshMock=async()=>null;

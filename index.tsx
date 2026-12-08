@@ -552,7 +552,8 @@ function plan(old, incoming, newId) {
     if(matches?.length===1&&!used.has(matches[0]))pair(matches[0],next);
   }
   const oldByName=groupBy(old.filter(e=>!used.has(e)),lessonKey);
-  for(const [key,next] of groupBy(out,lessonKey)){
+  const nextByName=oldByName.size&&paired.size<out.length?groupBy(out,lessonKey):new Map();
+  for(const [key,next] of nextByName){
     let ns=next.filter(e=>!paired.has(e)),os=oldByName.get(key)||[];
     if(!ns.length||!os.length)continue;
     // One unmatched instance in the same teaching week is an explainable inference.
@@ -985,8 +986,10 @@ async function upgradeExamTitles(state,store,calendar,index,prefix,windows,check
   const ranges=mergeCalendarRanges([...windows,...indexedExamWindows(index,prefix)]);
   for(const [start,end] of ranges){
     for(let at=start;at<end;at+=90*DAY){
+      const stop=Math.min(at+90*DAY,end);
+      const titlesToVerify=new Map();
       checkpoint();
-      for(const ev of await calendarRows(at,Math.min(at+90*DAY,end),calendar)){
+      for(const ev of await calendarRows(at,stop,calendar)){
         const previous=String(ev.title||'');
         if(!previous.startsWith(LEGACY_EXAM_ICON)&&!previous.endsWith(EXAM_LABEL))continue;
         const title=examTitle(previous);
@@ -998,14 +1001,26 @@ async function upgradeExamTitles(state,store,calendar,index,prefix,windows,check
         const oldId=ev.identifier;
         ev.title=title;
         await ev.save();
-        assert((await calendarRows(+ev.startDate,+ev.endDate,calendar)).some(item=>
-          item.identifier===ev.identifier&&item.title===title),'CALENDAR_VERIFY');
         if(ev.identifier!==oldId){
+          // Verify a changed identifier before committing its recovery mapping.
+          const occurrence=occurrenceKey(ev);
+          assert((await calendarRows(+ev.startDate,+ev.endDate,calendar)).some(item=>
+            occurrenceKey(item)===occurrence&&item.title===title),'CALENDAR_VERIFY');
           delete index[oldId];
           index[ev.identifier]=key;
           state.examIndex=index;
           store.write(state);
+        }else{
+          titlesToVerify.set(occurrenceKey(ev),title);
         }
+      }
+      if(titlesToVerify.size){
+        checkpoint();
+        for(const ev of await calendarRows(at,stop,calendar)){
+          const occurrence=occurrenceKey(ev);
+          if(titlesToVerify.get(occurrence)===ev.title)titlesToVerify.delete(occurrence);
+        }
+        assert(!titlesToVerify.size,'CALENDAR_VERIFY');
       }
     }
   }
@@ -1630,9 +1645,8 @@ function eventRecord(ev,owner,byNative=null) {
     originalTitleFromCalendar(ev.title||'',meta.teachers||[]);
   const actual=String(ev.title||'');
   const teachers=meta.teachers??indexed?.teachers??[];
-  const expected=legacyCalendarTitle({title:canonical,teachers});
   // Treat an unexpected manual title edit as a changed course, not a match.
-  const title=actual===canonical||actual===expected?canonical:actual;
+  const title=actual===canonical||actual===legacyCalendarTitle({title:canonical,teachers})?canonical:actual;
   const rec={...meta,title,teachers,location:ev.location||'',start:ev.startDate.toISOString(),end:ev.endDate.toISOString()};
   validateRecords([rec],'MARKER_CORRUPT');return rec;
 }
