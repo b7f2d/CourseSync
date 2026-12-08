@@ -562,6 +562,45 @@ test('large calendar queries read the selected native calendar identifier only o
  a.deepEqual(Array.from(result),events);
  a.equal(identifierReads,1);
 });
+test('course verification overlaps its calendar windows before starting writes',async()=>{
+ const e=await env(),rec=lesson();
+ let inFlight=0,peak=0;
+ const getAll=e.Event.getAll;
+ e.Event.getAll=async(...args)=>{
+   peak=Math.max(peak,++inFlight);
+   await new Promise(resolve=>setTimeout(resolve,10));
+   try{return await getAll(...args);}finally{inFlight--;}
+ };
+ const save=e.Event.prototype.save;
+ e.Event.prototype.save=function(){a.equal(inFlight,0);return save.call(this);};
+ const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);
+ await e.m.applyTransaction(tx([],[rec]),adapter);
+ a.equal(e.db.length,1);
+ a.equal(peak,3);
+});
+
+test('exam verification limits concurrent reads and stops before writes if any window fails',async()=>{
+ const e=await env(),now=Date.parse('2026-11-16T00:00:00Z');
+ const prefix='[COURSESYNC_EXAM '+e.state.owner+'] ';
+ e.state.examTitleFormat='prefix';
+ e.state.examIndex=Object.fromEntries(Array.from({length:5},(_,i)=>
+   ['old-'+i,prefix+JSON.stringify(['历史考试 '+i,'期末',now-(i+1)*100*86400000])]));
+ const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
+   text:'<table id="exams"><tr data-finished="false"><td><div class="time">2026-11-17 08:00~10:00</div></td><td><div>统计学</div>期末</td><td></td></tr></table>'})};
+ const getAll=e.Event.getAll;
+ let inFlight=0,peak=0,reads=0;
+ e.Event.getAll=async(...args)=>{
+   const read=++reads;
+   peak=Math.max(peak,++inFlight);
+   await new Promise(resolve=>setTimeout(resolve,10));
+   try{return read===2?null:await getAll(...args);}finally{inFlight--;}
+ };
+ await a.rejects(()=>e.m.syncExams(http,e.state,e.store,e.calendar,()=>{},now),code('CALENDAR_PERMISSION'));
+ a.equal(peak,3);
+ a.equal(reads,3);
+ a.equal(inFlight,0);
+ a.deepEqual(e.requests,[]);
+});
 test('series same native ID at different weeks is not collapsed',async()=>{const e=await env();e.add(lesson(),{id:'series'});e.add(lesson(),{id:'series',offset:7*86400000});const rows=await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).scan('2026-09-07',[lesson()]);a.equal(rows.length,2);});
 test('different native IDs sharing logical marker retain both dates for replacement',async()=>{const e=await env();e.add(lesson());e.add(lesson(),{offset:7*86400000});const rows=await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).scan('2026-09-07',[lesson()]);a.equal(rows.length,2);});
 test('unattended identical sync is idempotent',async()=>{const e=await env();e.add(lesson());const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);await e.m.applyTransaction(tx([lesson()],[lesson()]),adapter);await e.m.applyTransaction(tx([lesson()],[lesson()]),adapter);a.equal(e.db.length,1);a.equal(e.requests.length,0);});

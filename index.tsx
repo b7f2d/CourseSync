@@ -1080,16 +1080,18 @@ async function syncExams(http,state,store,calendar,progress,now=Date.now(),check
   const keyOf=ev=>examKey(ev,index);
   const read=async()=>{
     const owned=new Map();
-    for(const [start,stop] of windows){
+    await readCalendarWindows(windows,async ([start,stop])=>{
       checkpoint();
-      for(const ev of await calendarRows(start,stop,calendar)){
+      return calendarRows(start,stop,calendar);
+    },rows=>{
+      for(const ev of rows){
         const key=keyOf(ev);
         if(key){
           assert(isStandaloneEvent(ev)&&!ev.attendees?.length,'MANAGED_SERIES');
           owned.set(occurrenceKey(ev),ev);
         }
       }
-    }
+    });
     checkpoint();return [...owned.values()];
   };
   state.lastStage='考试：读取已有日程';
@@ -1586,6 +1588,19 @@ async function calendarRows(start,end,calendar){
     return eventCalendar&&eventCalendar.identifier===calendarId;
   });
 }
+async function readCalendarWindows(windows,read,collect){
+  const width=3;
+  for(let offset=0;offset<windows.length;offset+=width){
+    const batch=windows.slice(offset,offset+width);
+    // Settle the entire bounded batch before advancing to another sync phase.
+    const results=await Promise.allSettled(batch.map(read));
+    const failed=results.find(result=>result.status==='rejected');
+    if(failed)throw failed.reason;
+    for(const [i,result] of results.entries()){
+      if(result.status==='fulfilled')collect(result.value,batch[i]);
+    }
+  }
+}
 function assertNonRecurring(rows){
   const ids=new Map(),logical=new Map();
   for(const {ev,rec} of rows){
@@ -1677,28 +1692,32 @@ class CalendarAdapter {
     const aligned=reuseWindows||refreshWindows;
     const found=new Map(),windowSize=180*DAY;
     const first=aligned?Math.floor(lo/windowSize)*windowSize:lo;
+    const windows=[];
     for(let start=first;start<hi;start+=windowSize){
+      windows.push([start,aligned?start+windowSize:Math.min(hi,start+windowSize)]);
+    }
+    await readCalendarWindows(windows,async ([start,end])=>{
       this.budget();
       this.store.check();
-      let rows=reuseWindows?this.verifiedWindows.get(start):undefined;
-      if(!rows){
-        const end=aligned?start+windowSize:Math.min(hi,start+windowSize);
-        const calendarEvents=await calendarRows(start,end,this.calendar);
-        this.store.check();
-        rows=[];
-        for(const ev of calendarEvents){
-          const rec=eventRecord(ev,this.owner,this.byNative);
-          if(rec)rows.push({ev,rec});
-        }
-        if(aligned)this.verifiedWindows.set(start,rows);
+      const cached=reuseWindows?this.verifiedWindows.get(start):undefined;
+      if(cached)return cached;
+      const calendarEvents=await calendarRows(start,end,this.calendar);
+      this.store.check();
+      const rows=[];
+      for(const ev of calendarEvents){
+        const rec=eventRecord(ev,this.owner,this.byNative);
+        if(rec)rows.push({ev,rec});
       }
+      return rows;
+    },(rows,[start])=>{
+      if(aligned)this.verifiedWindows.set(start,rows);
       for(const row of rows){
         if(semesterId!==null&&row.rec.sid!==semesterId)continue;
         const {ev}=row;
         if(aligned&&(+ev.endDate<=lo||+ev.startDate>=hi))continue;
         found.set(occurrenceKey(ev),row);
       }
-    }
+    });
     return [...found.values()];
   }
   async save(e,existing){this.store.check();if(existing)assert(existing.calendar&&existing.calendar.identifier===this.calendar.identifier&&eventRecord(existing,this.owner,this.byNative),'FOREIGN_EVENT');const ev=existing||new CalendarEvent();ev.calendar=this.calendar;ev.title=e.title;restoreCalendarRoom(ev,e.location);ev.notes=notes(e,this.owner);ev.isAllDay=false;ev.timeZone='Asia/Shanghai';ev.startDate=new Date(e.start);ev.endDate=new Date(e.end);await ev.save();this.byNative.set(ev.identifier,e);this.hasMarkerWrites=true;return ev.identifier;}
