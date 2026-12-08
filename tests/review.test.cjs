@@ -576,7 +576,27 @@ test('course verification overlaps its calendar windows before starting writes',
  const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);
  await e.m.applyTransaction(tx([],[rec]),adapter);
  a.equal(e.db.length,1);
- a.equal(peak,3);
+ a.equal(peak,2);
+});
+
+test('merged course reads keep events that touch or cross adjacent cache boundaries',async()=>{
+ const e=await env(),anchor='2026-09-07',day=86400000;
+ const lo=Date.parse(anchor+'T00:00:00+08:00')-30*day;
+ const window=180*day,split=(Math.floor(lo/window)+1)*window;
+ for(const [id,from,to] of [['before',-2,0],['across',-1,1],['after',0,2]]){
+   e.add(lesson({id,start:new Date(split+from*day).toISOString(),end:new Date(split+to*day).toISOString()}));
+ }
+ const getAll=e.Event.getAll,ranges=[];
+ e.Event.getAll=async(lo,hi,...args)=>{ranges.push([+lo,+hi]);return getAll(lo,hi,...args);};
+ const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);
+ const scan=()=>adapter.scan(anchor,[],{reuseWindows:true});
+ a.deepEqual(Array.from(await scan(),row=>row.rec.id),['before','across','after']);
+ a.equal(ranges.length,2);
+ a.ok(ranges.every(([from,to])=>to-from<=360*day));
+ a.deepEqual(Array.from(adapter.verifiedWindows.get(split-window),row=>row.rec.id),['before','across']);
+ a.deepEqual(Array.from(adapter.verifiedWindows.get(split),row=>row.rec.id),['across','after']);
+ a.deepEqual(Array.from(await scan(),row=>row.rec.id),['before','across','after']);
+ a.equal(ranges.length,2);
 });
 
 test('exam verification limits concurrent reads and stops before writes if any window fails',async()=>{
@@ -656,7 +676,7 @@ test('new course transaction shares pre-write and verified post-write calendar r
  await e.m.finishTx(e.state,e.store,adapter,()=>{});
  a.equal(e.state.semesters['161'].index[rec.id],e.db[0].identifier);
  a.equal(e.db[0].notes,'');
- a.equal(reads,10);
+ a.equal(reads,7);
 });
 test('backup failure prevents every calendar write',async()=>{const e=await env();e.state.tx=tx([],[lesson()]);const old=e.store.fm.writeString;e.store.fm.writeString=(p,t)=>{if(p.includes('同步前'))return;old(p,t)};await a.rejects(()=>e.m.finishTx(e.state,e.store,new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store),()=>{}),code('BACKUP_FAILED'));a.equal(e.requests.length,0);});
 test('ICS output escapes text and folds at 75 UTF8 bytes',async()=>{const {m}=await env();const text=m.ics([lesson({title:'中文'.repeat(80)+'\nX;,'})]);a.match(text,/\\nX\\;\\,/);for(const line of text.split('\r\n'))a.ok(Buffer.byteLength(line)<=75);a.match(text,/DTSTART:20260907T000000Z/);a.doesNotMatch(text,/教师|张老师/);});
@@ -810,7 +830,7 @@ test('automatic refresh leaves blank notes untouched and clears edited notes in 
  const courseReads=[];
  const getEvents=e.Event.getAll;
  e.Event.getAll=(start,end,calendars)=>{
-   if(end-start===180*86400000)courseReads.push(+start);
+   if([180,360].includes((end-start)/86400000))courseReads.push(+start);
    return getEvents(start,end,calendars);
  };
  let stateWrites=0;
@@ -824,7 +844,7 @@ test('automatic refresh leaves blank notes untouched and clears edited notes in 
  a.deepEqual(queried,['161','160','159','exams']);
  a.equal(e.requests.filter(request=>request[0]==='save').length,0);
  t.diagnostic('Course calendar reads across three unchanged terms: '+courseReads.length);
- a.equal(courseReads.length,6,'reuse the verified course rows across terms');
+ a.equal(courseReads.length,3,'reuse the verified course rows across terms');
  a.equal(stateWrites,2,'persist only the run start and the verified result');
  a.ok(e.db.every(event=>!event.notes));
  a.match(e.sandbox.output,/刷新成功/);
@@ -1310,7 +1330,7 @@ test('first refresh reuses the recovery scan when the course backup has the same
  const backup=JSON.parse(e.files.get(e.store.path(state.lastSyncBackupName)));
  a.equal(backup.visible[0].record.id,rec.id);
  a.equal(e.db[0].notes,'');
- a.equal(reads,13);
+ a.equal(reads,11);
 });
 test('course recovery refreshes the backup scan if a recovered event extends its date range',async()=>{
  const e=await env();

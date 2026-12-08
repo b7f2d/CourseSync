@@ -1691,17 +1691,24 @@ class CalendarAdapter {
     // before the next term can reuse them. Transactions always use fresh reads.
     if(!reuseWindows)this.verifiedWindows.clear();
     const aligned=reuseWindows||refreshWindows;
-    const found=new Map(),windowSize=180*DAY;
+    const windowSize=180*DAY;
+    const snapshot=aligned?this.verifiedWindows:new Map();
     const first=aligned?Math.floor(lo/windowSize)*windowSize:lo;
-    const windows=[];
+    const windows=[],queries=[];
     for(let start=first;start<hi;start+=windowSize){
-      windows.push([start,aligned?start+windowSize:Math.min(hi,start+windowSize)]);
+      const end=aligned?start+windowSize:Math.min(hi,start+windowSize);
+      windows.push(start);
+      if(snapshot.has(start))continue;
+      const previous=queries.at(-1);
+      if(previous?.end===start&&previous.split===null){
+        previous.end=end;
+        previous.split=start;
+      }else queries.push({start,end,split:null});
     }
-    await readCalendarWindows(windows,async ([start,end])=>{
+    // Merge adjacent misses while keeping the original window boundaries for reuse.
+    await readCalendarWindows(queries,async ({start,end})=>{
       this.budget();
       this.store.check();
-      const cached=reuseWindows?this.verifiedWindows.get(start):undefined;
-      if(cached)return cached;
       const calendarEvents=await calendarRows(start,end,this.calendar);
       this.store.check();
       const rows=[];
@@ -1710,15 +1717,24 @@ class CalendarAdapter {
         if(rec)rows.push({ev,rec});
       }
       return rows;
-    },(rows,[start])=>{
-      if(aligned)this.verifiedWindows.set(start,rows);
-      for(const row of rows){
+    },(rows,{start,split})=>{
+      if(split===null){
+        snapshot.set(start,rows);
+      }else{
+        snapshot.set(start,rows.filter(({ev})=>+ev.startDate<split));
+        snapshot.set(split,rows.filter(({ev})=>+ev.endDate>split));
+      }
+    });
+    this.budget();
+    const found=new Map();
+    for(const start of windows){
+      for(const row of snapshot.get(start)){
         if(semesterId!==null&&row.rec.sid!==semesterId)continue;
         const {ev}=row;
         if(aligned&&(+ev.endDate<=lo||+ev.startDate>=hi))continue;
         found.set(occurrenceKey(ev),row);
       }
-    });
+    }
     return [...found.values()];
   }
   async save(e,existing){this.store.check();if(existing)assert(existing.calendar&&existing.calendar.identifier===this.calendar.identifier&&eventRecord(existing,this.owner,this.byNative),'FOREIGN_EVENT');const ev=existing||new CalendarEvent();ev.calendar=this.calendar;ev.title=e.title;restoreCalendarRoom(ev,e.location);ev.notes=notes(e,this.owner);ev.isAllDay=false;ev.timeZone='Asia/Shanghai';ev.startDate=new Date(e.start);ev.endDate=new Date(e.end);await ev.save();this.byNative.set(ev.identifier,e);this.hasMarkerWrites=true;return ev.identifier;}
