@@ -904,6 +904,16 @@ function indexedExamWindows(index,prefix){
   }
   return ranges;
 }
+function mergeCalendarRanges(ranges){
+  ranges.sort((a,b)=>a[0]-b[0]);
+  const merged=[];
+  for(const [start,end] of ranges){
+    const last=merged[merged.length-1];
+    if(last&&start<=last[1])last[1]=Math.max(last[1],end);
+    else merged.push([start,end]);
+  }
+  return merged;
+}
 async function migrateLegacyExamCalendar(state,store,calendar,windows,progress,checkpoint,examKey){
   const legacyId=state.examCalendarId;
   if(!legacyId||legacyId===calendar.identifier){
@@ -920,16 +930,10 @@ async function migrateLegacyExamCalendar(state,store,calendar,windows,progress,c
   const prefix=EXAM_MARKER+state.owner+'] ';
   const index=Object.assign(Object.create(null),state.examIndex);
   const keyOf=ev=>examKey(ev,index);
-  const ranges=[...windows,...dedicatedWindows(state),...indexedExamWindows(index,prefix)].sort((a,b)=>a[0]-b[0]);
-  const merged=[];
-  for(const [start,end] of ranges){
-    const last=merged[merged.length-1];
-    if(last&&start<=last[1])last[1]=Math.max(last[1],end);
-    else merged.push([start,end]);
-  }
+  const ranges=mergeCalendarRanges([...windows,...dedicatedWindows(state),...indexedExamWindows(index,prefix)]);
   const readOwned=async cal=>{
     const found=new Map();
-    for(const [start,end] of merged){
+    for(const [start,end] of ranges){
       for(let at=start;at<end;at+=90*DAY){
         checkpoint();
         for(const ev of await calendarRows(at,Math.min(at+90*DAY,end),cal)){
@@ -978,7 +982,8 @@ async function migrateLegacyExamCalendar(state,store,calendar,windows,progress,c
 }
 async function upgradeExamTitles(state,store,calendar,index,prefix,windows,checkpoint,examKey){
   if(state.examTitleFormat==='prefix')return;
-  for(const [start,end] of [...windows,...indexedExamWindows(index,prefix)]){
+  const ranges=mergeCalendarRanges([...windows,...indexedExamWindows(index,prefix)]);
+  for(const [start,end] of ranges){
     for(let at=start;at<end;at+=90*DAY){
       checkpoint();
       for(const ev of await calendarRows(at,Math.min(at+90*DAY,end),calendar)){
@@ -1676,10 +1681,11 @@ class CalendarAdapter {
   async save(e,existing){this.store.check();if(existing)assert(existing.calendar&&existing.calendar.identifier===this.calendar.identifier&&eventRecord(existing,this.owner,this.byNative),'FOREIGN_EVENT');const ev=existing||new CalendarEvent();ev.calendar=this.calendar;ev.title=e.title;restoreCalendarRoom(ev,e.location);ev.notes=notes(e,this.owner);ev.isAllDay=false;ev.timeZone='Asia/Shanghai';ev.startDate=new Date(e.start);ev.endDate=new Date(e.end);await ev.save();this.byNative.set(ev.identifier,e);this.hasMarkerWrites=true;return ev.identifier;}
   async remove(ev){this.store.check();assert(ev.calendar&&ev.calendar.identifier===this.calendar.identifier&&eventRecord(ev,this.owner,this.byNative),'FOREIGN_EVENT');await ev.remove();this.store.check();}
 }
-async function applyTransaction(tx,adapter,budget=()=>{}) {
+async function applyTransaction(tx,adapter,budget=()=>{},initialRows=null) {
   validateRecords(tx.before);validateRecords(tx.target);
   assert(tx.sid&&[...tx.before,...tx.target].every(e=>e.sid===tx.sid),'STATE_CORRUPT');
-  const live=await adapter.scan(tx.anchor,[...tx.before,...tx.target]),byId=new Map();
+  const scanRecords=[...tx.before,...tx.target];
+  const live=initialRows??await adapter.scan(tx.anchor,scanRecords),byId=new Map();
   for(const x of live){if(x.rec.sid!==tx.sid)continue;const list=byId.get(x.rec.id)||[];list.push(x);byId.set(x.rec.id,list);}
   // In this user's disposable dedicated calendar, old marked series can be
   // replaced too. Create a standalone target first, then remove old occurrences.
@@ -1690,18 +1696,28 @@ async function applyTransaction(tx,adapter,budget=()=>{}) {
     const dates=new Set(list.map(x=>x.rec.start+'\0'+x.rec.end));
     if(dates.size>1||list.some(({ev})=>!isStandaloneEvent(ev))||!list.every(x=>sameCalendarCourse(x.rec,list[0].rec)))replacements.add(id);
   }
-  for(const e of tx.target){budget();const primary=(byId.get(e.id)||[])[0];if(replacements.has(e.id)||!primary||!sameCalendarCourse(primary.rec,e))await adapter.save(e,replacements.has(e.id)?null:primary&&primary.ev);}
+  let needsRescan=false;
+  for(const e of tx.target){
+    budget();
+    const primary=byId.get(e.id)?.[0];
+    if(replacements.has(e.id)||!primary||!sameCalendarCourse(primary.rec,e)){
+      await adapter.save(e,replacements.has(e.id)?null:primary?.ev);
+      needsRescan=true;
+    }
+  }
   const targetIds=new Set(tx.target.map(e=>e.id));
   const removed=new Set([...tx.before.filter(e=>!targetIds.has(e.id)).map(e=>e.id),...[...byId.keys()].filter(id=>!targetIds.has(id))]);
   for(const [id,list] of byId){
     const drops=removed.has(id)||replacements.has(id)?list:targetIds.has(id)?list.slice(1):[];
     for(const item of drops){
+      needsRescan=true;
       budget();const fresh=await calendarRows(+item.ev.startDate-1000,+item.ev.endDate+1000,adapter.calendar);
       const current=fresh.find(e=>e.identifier===item.ev.identifier&&+e.startDate===+item.ev.startDate&&+e.endDate===+item.ev.endDate);
       if(current)await adapter.remove(current); // A previous removal may already remove a series.
     }
   }
-  budget();const after=await adapter.scan(tx.anchor,[...tx.before,...tx.target]),index={};
+  budget();
+  const after=needsRescan?await adapter.scan(tx.anchor,scanRecords):live,index={};
   const verified=new Map();
   for(const row of after){
     if(row.rec.sid!==tx.sid)continue;
@@ -1713,7 +1729,7 @@ async function applyTransaction(tx,adapter,budget=()=>{}) {
     assert(row&&isStandaloneEvent(row.ev)&&!row.ev.attendees?.length&&sameCalendarCourse(row.rec,e),'CALENDAR_VERIFY');
     index[e.id]=row.ev.identifier;
   }
-  return index;
+  return {index,rows:[...verified.values()]};
 }
 
 async function notify(id,body) {const n=new Notification();n.identifier='nufe-local-'+id;n.title='CourseSync';n.body=body;n.sound='default';n.openURL=HostScript.createRunURLScheme(HostScript.name,{mode:'menu'});await n.schedule();}
@@ -2388,7 +2404,7 @@ async function polishTermNotes(calendar,state,store,sid,budget,{checked=null}={}
   // EventKit may acknowledge a write without actually persisting it.
   // Re-read after changes to verify the cleared notes and indexed event IDs.
   if(modified){
-    const after=(await adapter.scan(term.anchor,term.events,{refreshWindows:!!checked}))
+    const after=(await adapter.scan(term.anchor,term.events,{refreshWindows:!!checked?.adapter}))
       .filter(x=>x.rec.sid===String(sid));
     const done=new Map();
     for(const item of after){
@@ -2470,10 +2486,11 @@ async function removeMatchedOldCourses(calendar,state,store,sid,budget,{previous
 async function finishTx(state,store,adapter,budget) {
   const tx=state.tx;
   assert(tx.calendarId==null||tx.calendarId===adapter.calendar.identifier,'BACKUP_FAILED');
+  let initialRows=null;
   if(!tx.backupName){
-    const live=await adapter.scan(tx.anchor,[...tx.before,...tx.target]);
+    initialRows=await adapter.scan(tx.anchor,[...tx.before,...tx.target]);
     const name='同步前快照-'+tx.id+'.json';
-    writeVerified(store,name,JSON.stringify({version:1,calendarId:adapter.calendar.identifier,before:tx.before,target:tx.target,visible:live.map(x=>({record:x.rec,notes:x.ev.notes||''})),stamp:tx.stamp},null,2));
+    writeVerified(store,name,JSON.stringify({version:1,calendarId:adapter.calendar.identifier,before:tx.before,target:tx.target,visible:initialRows.map(x=>({record:x.rec,notes:x.ev.notes||''})),stamp:tx.stamp},null,2));
     tx.backupName=name;state.lastSyncBackupName=name;store.write(state);
   }
   assert(store.fm.fileExists(store.path(tx.backupName)),'BACKUP_FAILED');
@@ -2481,14 +2498,14 @@ async function finishTx(state,store,adapter,budget) {
   assert(backup.calendarId===adapter.calendar.identifier&&JSON.stringify(backup.before)===JSON.stringify(tx.before)&&JSON.stringify(backup.target)===JSON.stringify(tx.target),'BACKUP_FAILED');
   adapter.hasMarkerWrites=false;
   state.lastStage='核验并更新学期 '+tx.sid+' 的日历事件';
-  const index=await applyTransaction(tx,adapter,budget);
+  const {index,rows}=await applyTransaction(tx,adapter,budget,initialRows);
   const oldTerm=state.semesters[tx.sid];
   const sourceChanges=tx.changes.added+tx.changes.removed+tx.changes.changed;
   state.semesters[tx.sid]={events:tx.target,index,anchor:tx.anchor,name:tx.name,lastSuccess:new Date().toISOString(),skipped:tx.skipped,
     notesFormat:(sourceChanges||adapter.hasMarkerWrites)?1:(oldTerm?.notesFormat||1),
     legacyMatchedCleanAt:sourceChanges?null:(oldTerm?.legacyMatchedCleanAt||null)};
   state.tx=null;store.write(state);
-  await polishTermNotes(adapter.calendar,state,store,tx.sid,budget);
+  await polishTermNotes(adapter.calendar,state,store,tx.sid,budget,{checked:{rows}});
   await removeMatchedOldCourses(adapter.calendar,state,store,tx.sid,budget,{previous:tx.before});
 }
 function selectTermIds(info,state,interactive){

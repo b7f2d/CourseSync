@@ -394,6 +394,28 @@ test('refresh moves the old suffix on an archived exam without touching other em
  a.ok(e.requests.some(([kind,id])=>kind==='remove'&&id===owned.identifier));
 });
 
+test('exam title migration coalesces indexed ranges without narrowing coverage',async()=>{
+ const e=await env();
+ const now=Date.parse('2026-11-16T00:00:00Z');
+ const prefix='[COURSESYNC_EXAM '+e.state.owner+'] ';
+ e.state.examTitleFormat='suffix';
+ e.state.examIndex=Object.fromEntries(Array.from({length:2200},(_,i)=>
+   ['stale-'+i,prefix+JSON.stringify(['旧考试 '+i,'期末',now+2*86400000+i*1800000])]));
+ const past=now-180*86400000;
+ const moved=e.add({title:'历史考试（考试）',start:new Date(past-3600000).toISOString(),
+   end:new Date(past-1800000).toISOString()},{notes:''});
+ e.state.examIndex[moved.identifier]=prefix+JSON.stringify(['历史考试','期末',past]);
+ const reads=[];
+ const getAll=e.Event.getAll;
+ e.Event.getAll=async(...args)=>{reads.push([+args[0],+args[1]]);return getAll(...args);};
+ const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
+   text:'<table id="exams"><tr class="tr-empty"><td>暂无</td></tr></table>'})};
+ await e.m.syncExams(http,e.state,e.store,e.calendar,()=>{},now);
+ a.ok(e.requests.some(([kind,id])=>kind==='save'&&id===moved.identifier));
+ a.equal(e.state.examTitleFormat,'prefix');
+ a.equal(reads.length,11);
+});
+
 test('cancel school selection leaves credentials and configuration unchanged',async()=>{
   const e=await env({hostEnv:'index'});
   e.sandbox.__nativeRefreshMock=async()=>null;
@@ -498,6 +520,19 @@ test('silent save no-op fails post-write verification',async()=>{const e=await e
 test('silent deletion no-op fails post-write verification',async()=>{const e=await env();e.add(lesson());e.setNoRemove(true);await a.rejects(()=>e.m.applyTransaction(tx([lesson()],[]),new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store)),code('CALENDAR_VERIFY'));});
 test('calendar write error retains transaction for recovery',async()=>{const e=await env();e.state.tx=tx([],[lesson()]);e.setSaveFailure(true);await a.rejects(()=>e.m.finishTx(e.state,e.store,new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store),()=>{}));a.ok(e.state.tx);a.ok(e.files.has(e.store.path(e.state.tx.backupName)));});
 test('transaction snapshot exists before first mutation',async()=>{const e=await env();e.state.tx=tx([],[lesson()]);const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);const save=adapter.save.bind(adapter);adapter.save=async(...args)=>{a.ok(e.state.tx.backupName);a.ok(e.files.has(e.store.path(e.state.tx.backupName)));return save(...args)};await e.m.finishTx(e.state,e.store,adapter,()=>{});a.equal(e.state.tx,null);});
+test('new course transaction shares pre-write and verified post-write calendar reads',async()=>{
+ const e=await env();
+ const rec=lesson();
+ e.state.tx=tx([],[rec]);
+ let reads=0;
+ const getAll=e.Event.getAll;
+ e.Event.getAll=async(...args)=>{reads++;return getAll(...args);};
+ const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);
+ await e.m.finishTx(e.state,e.store,adapter,()=>{});
+ a.equal(e.state.semesters['161'].index[rec.id],e.db[0].identifier);
+ a.equal(e.db[0].notes,'');
+ a.equal(reads,10);
+});
 test('backup failure prevents every calendar write',async()=>{const e=await env();e.state.tx=tx([],[lesson()]);const old=e.store.fm.writeString;e.store.fm.writeString=(p,t)=>{if(p.includes('同步前'))return;old(p,t)};await a.rejects(()=>e.m.finishTx(e.state,e.store,new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store),()=>{}),code('BACKUP_FAILED'));a.equal(e.requests.length,0);});
 test('ICS output escapes text and folds at 75 UTF8 bytes',async()=>{const {m}=await env();const text=m.ics([lesson({title:'中文'.repeat(80)+'\nX;,'})]);a.match(text,/\\nX\\;\\,/);for(const line of text.split('\r\n'))a.ok(Buffer.byteLength(line)<=75);a.match(text,/DTSTART:20260907T000000Z/);a.doesNotMatch(text,/教师|张老师/);});
 test('diagnostics never expose native raw error contents',async()=>{const {m}=await env();a.doesNotMatch(m.errorMessage(Error('password=VERY_SECRET'),{lastStage:'测试阶段'}),/VERY_SECRET/);});
@@ -2187,7 +2222,7 @@ test('a newly written marked event recovers the base title without an index',asy
  a.equal(e.db[0].title,'高等数学');
  a.doesNotMatch(e.db[0].notes,/张老师|teachers/);
  const adapter=new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store);
- const index=await e.m.applyTransaction(tx([], [rec]),adapter);
+ const {index}=await e.m.applyTransaction(tx([], [rec]),adapter);
  a.equal(index[rec.id],e.db[0].identifier);
  a.deepEqual(e.requests.map(x=>x[0]),['save']);
 });
