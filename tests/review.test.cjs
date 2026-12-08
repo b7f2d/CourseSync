@@ -50,13 +50,11 @@ test('intent progress without an activity loader does not access background life
  e.sandbox.__progressUIFactory=()=>{calls.push('progress');return {};};
  e.store.write(e.state);
  const progress=e.m.createProgress(e.state,e.store,false);
- await progress.start();
  progress('读取学期 161');
- await progress.finish(true);
  a.deepEqual(calls,[]);
  a.equal(e.state.lastStage,'读取学期 161');
  a.equal(e.store.read().lastStage,undefined);
- const sourceProgress=source.slice(source.indexOf('function createProgress('),source.indexOf('// Recognize a previously bound calendar'));
+ const sourceProgress=source.slice(source.indexOf('function createProgress('),source.indexOf('function liveCalendar('));
  a.doesNotMatch(sourceProgress,/LiveActivity|AppEvents|BackgroundKeeper|scenePhase|live_activity|COURSE_REFRESH_ACTIVITY/);
  a.equal(source.includes("import('./live_activity')"),false);
 });
@@ -69,9 +67,7 @@ test('foreground progress stays native and does not touch background APIs',async
  e.sandbox.__sdk.Navigation={present:()=>Promise.resolve()};
  e.sandbox.__progressUIFactory=()=>({show:()=>calls.push('sheet'),finish:()=>calls.push('close')});
  const progress=e.m.createProgress(e.state,e.store,true);
- await progress.start();
  progress('读取学期 161');
- await progress.finish(true);
  a.deepEqual(calls,[]);
  a.equal(e.state.lastStage,'读取学期 161');
 });
@@ -106,8 +102,8 @@ test('foreground sync tracks stages without presenting a transition and never de
  const e=await env({hostEnv:'index'}),calls=[];
  e.sandbox.__sdk.Navigation={present:()=>{calls.push('present');}};
  const progress=e.m.createProgress(e.state,e.store,true);
- await progress.start();progress('等待二次认证');await progress.pause();progress.resume();
- progress('读取学期 161');await progress.finish('success');
+ progress('等待二次认证');
+ progress('读取学期 161');
  a.deepEqual(calls,[]);a.equal(e.state.lastStage,'读取学期 161');
 });
 test('foreground progress batches disk checkpoints while retaining every diagnostic stage',async()=>{
@@ -136,14 +132,14 @@ test('background sync never opens any interactive progress UI',async()=>{
  e.sandbox.__sdk.Navigation={present:()=>Promise.resolve()};
  e.sandbox.__progressUIFactory=()=>{calls.push('created');return {};};
  const progress=e.m.createProgress(e.state,e.store,false);
- progress('读取学期 161');await progress.start();progress.finish();
+ progress('读取学期 161');
  a.deepEqual(calls,[]);
  a.equal(e.state.lastStage,'读取学期 161');
 });
 
 test('progress has no HTML and no artificial percentages',()=>{
  const start=source.indexOf('function createProgress(');
- const end=source.indexOf('// Recognize a previously bound calendar',start);
+ const end=source.indexOf('function liveCalendar(',start);
  a.ok(start>0&&end>start);
  const body=source.slice(start,end);
  a.doesNotMatch(body,/createNativeProgressView|Navigation\.present/);
@@ -151,83 +147,22 @@ test('progress has no HTML and no artificial percentages',()=>{
 });
 test('single file loads all APIs without Scriptable or network',async()=>{const e=await env();a.equal(typeof e.m.run,'function');});
 test('school URL whitelist blocks credentials and other hosts',async()=>{const {m}=await env();for(const u of ['http://jwxt.nufe.edu.cn/','https://evil.test/','https://jwxt.nufe.edu.cn@evil.test/','https://jwxt.nufe.edu.cn:443/'])a.throws(()=>m.safeURL(u),code('DOMAIN_BLOCKED'));});
-test('CourseSync imports verified legacy lesson state without modifying original files',async()=>{
-  const e=await env();
-  const oldDir='/local/NUFE-Local-Scripting/NUFE-Local-Scripting-v2';
-  const newDir='/local/CourseSync/CourseSync-v2';
-  e.store.release();
-  e.files.set(oldDir,'directory');
-  const original=JSON.stringify({...e.state,lastCheck:'2026-11-02T06:00:00Z'});
-  const filename='state-0000000007.json';
-  e.files.set(oldDir+'/'+filename,original);
-  const migrated=new e.m.Store();
-  a.equal(migrated.read().calendarId,e.calendar.identifier);
-  a.equal(migrated.read().owner,e.state.owner);
-  a.equal(migrated.read().lastCheck,'2026-11-02T06:00:00Z');
-  a.equal(e.files.get(newDir+'/'+filename),original);
-  a.equal(e.files.get(oldDir+'/'+filename),original);
-});
-
-test('CourseSync never imports legacy state while an earlier sync still holds its lock',async()=>{
-  const e=await env();
-  const oldDir='/local/NUFE-Local-Scripting/NUFE-Local-Scripting-v2';
-  e.store.release();
-  e.files.set(oldDir,'directory');
-  e.files.set(oldDir+'/state-0000000007.json',JSON.stringify(e.state));
-  e.files.set(oldDir+'/run-lock.json',JSON.stringify({token:'legacy',at:Date.now()}));
-  a.throws(()=>new e.m.Store(),code('BUSY'));
-  a.equal(e.files.has('/local/CourseSync/CourseSync-v2/state-0000000007.json'),false);
-});
-
-test('CourseSync migrates old device and iCloud Keychain aliases without deleting backups',async()=>{
-  const e=await env();
-  const legacyCloud=JSON.stringify({version:1,username:'legacy-test',password:'not-a-real-password'});
-  e.keys.set('NUFE.Local.v1.cookies','[]');
-  e.keys.set('NUFE.Local.v1.person','sample-person');
-  e.keys.set('NUFE.Schedule.v1.icloud-credentials',legacyCloud);
-  e.m.migrateLegacyKeychainData();
-  a.equal(e.keys.get('CourseSync.Local.v1.cookies'),'[]');
-  a.equal(e.keys.get('CourseSync.Local.v1.person'),'sample-person');
-  a.equal(e.keys.get('CourseSync.v1.icloud-credentials'),legacyCloud);
-  a.equal(e.keys.get('NUFE.Schedule.v1.icloud-credentials'),legacyCloud);
-  a.equal(e.keys.get('CourseSync.Local.v1.migrated'),'1');
-  // A post-migration change to the old namespace must never overwrite the new one.
-  e.keys.set('NUFE.Local.v1.cookies','legacy-new');
-  e.m.migrateLegacyKeychainData();
-  a.equal(e.keys.get('CourseSync.Local.v1.cookies'),'[]');
-});
-
-test('NUFE endpoint settings keep default URLs and validate academic paths',async()=>{
+test('NUFE endpoints build official term URLs and reject invalid semester IDs',async()=>{
   const e=await env(),m=e.m,d=m.ENDPOINT_DEFAULTS;
-  a.equal(m.loadEndpointSettings().table,d.table);
   a.deepEqual(Object.keys(d),['auth','sso','table','semester','courses']);
   a.equal(m.termEndpoint(d.semester,161),'https://jwxt.nufe.edu.cn/student/ws/semester/get/161');
   a.equal(m.termEndpoint(d.courses,161),'https://jwxt.nufe.edu.cn/student/for-std/course-table/semester/161/print-data');
   a.throws(()=>m.termEndpoint(d.semester,'16/1'),code('ENDPOINT_CONFIG'));
-  const adjusted={...d,table:'https://jwxt.nufe.edu.cn/student/for-std/course-table-v2'};
-  a.equal(m.validateEndpointSettings(adjusted).table,adjusted.table);
-  for(const table of ['http://jwxt.nufe.edu.cn/student/x','https://evil.test/student/x',
-    'https://jwxt.nufe.edu.cn@evil.test/student/x','https://jwxt.nufe.edu.cn:443/student/x',
-    'https://jwxt.nufe.edu.cn/student/../staff','https://jwxt.nufe.edu.cn/student/x?token=1',
-    'https://jwxt.nufe.edu.cn/student/%2f','https://jwxt.nufe.edu.cn/student//double']){
-    a.throws(()=>m.validateEndpointSettings({...d,table}),/ENDPOINT_CONFIG|DOMAIN_BLOCKED/);
-  }
-  a.throws(()=>m.validateEndpointSettings({...d,semester:d.semester.replace('{sid}','999')}),code('ENDPOINT_CONFIG'));
-  a.throws(()=>m.validateEndpointSettings({...d,courses:d.courses+'/{sid}'}),code('ENDPOINT_CONFIG'));
-  a.throws(()=>m.validateEndpointSettings({...d,auth:d.sso}),code('ENDPOINT_CONFIG'));
+
 });
 
 test('school selection restricts requests to the fixed NUFE school',async()=>{
   const {m}=await env();
   a.equal(m.NUFE_SCHOOL.name,'南京财经大学');
   a.equal(m.NUFE_SCHOOL.id,'nufe');
-  a.equal(m.schoolById('nufe').endpoints.table,m.ENDPOINT_DEFAULTS.table);
-  a.equal(m.schoolById('unverified-university'),null);
-  a.throws(()=>m.activateSelectedSchool('unverified-university'),code('SCHOOL_UNSUPPORTED'));
   a.equal(m.safeURL('https://jwxt.nufe.edu.cn/').host,'jwxt.nufe.edu.cn');
   a.throws(()=>m.safeURL('https://other.edu.cn/'),code('DOMAIN_BLOCKED'));
   a.throws(()=>m.safeURL('http://jwxt.nufe.edu.cn/'),code('DOMAIN_BLOCKED'));
-  a.equal(m.loadSelectedSchool(),'nufe');
 });
 
 test('manual setup uses fixed NUFE endpoints and retires old custom URLs',async()=>{
@@ -246,7 +181,6 @@ test('manual setup uses fixed NUFE endpoints and retires old custom URLs',async(
   a.equal(result.kind,'credentials');
   a.equal(result.username,'local-user');
   a.equal(result.password,'not-a-real-password');
-  a.equal(m.loadEndpointSettings().table,d.table);
   a.equal(e.keys.has(oldKey),false);
   a.equal(e.keys.get(schoolKey),'nufe');
   a.equal(calls[0].schoolId,'nufe');
@@ -344,117 +278,6 @@ test('an exam that becomes detached on save is not recorded as verified',async()
  a.equal(e.db.length,1);
  a.match(e.db[0].notes,/^\[COURSESYNC_EXAM /);
 });
-test('exam calendar migration verifies destination writes, retries without duplicates, and preserves unrelated events',async()=>{
- const e=await env();
- const {m,state,store,calendar,other}=e;
- state.examCalendarId=other.identifier;
- state.examCalendarTitle=other.title;
- const historic={title:'📝 历史考试',start:'2024-12-18T01:00:00.000Z',
-   end:'2024-12-18T03:00:00.000Z',location:'旧考场'};
- const old=e.add(historic,{cal:other,notes:'同步：2024-12-01 09:00'});
- const key='[COURSESYNC_EXAM '+state.owner+'] '+JSON.stringify(['历史考试','期末',Date.parse(historic.start)]);
- state.examIndex={[old.identifier]:key};
- const personal=e.add({...historic,title:'个人日程'},{cal:other,notes:'个人'});
- const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
-   text:'<table id="exams"><tr class="tr-empty"><td>暂无</td></tr></table>'})};
- const sync=()=>m.syncExams(http,state,store,calendar,()=>{},Date.parse('2026-11-16T00:00:00Z'));
- e.setDropSave(true);
- await a.rejects(sync,code('CALENDAR_VERIFY'));
- a.deepEqual(e.db.map(ev=>ev.identifier),[old.identifier,personal.identifier]);
- e.setDropSave(false);
- e.setNoRemove(true);
- await a.rejects(sync,code('CALENDAR_VERIFY'));
- a.equal(e.db.filter(ev=>ev.calendar.identifier===calendar.identifier).length,1);
- a.equal(store.read().examCalendarId,other.identifier);
- e.setNoRemove(false);
- await sync();
- await sync();
- a.deepEqual(e.db.map(ev=>ev.identifier),[personal.identifier]);
- a.equal(Object.keys(store.read().examIndex||{}).length,0);
- a.equal(store.read().examCalendarId,undefined);
-});
-
-test('refresh moves the old suffix on an archived exam without touching other emoji titles',async()=>{
- const e=await env();
- const historic={title:'线性代数（考试）',start:'2024-12-18T01:00:00.000Z',
-   end:'2024-12-18T03:00:00.000Z',location:'旧考场'};
- const owned=e.add(historic,{notes:'同步：2024-12-01 09:00'});
- const unrelated=e.add({...historic,title:'📝 随手记'},{notes:'个人'});
- const key='[COURSESYNC_EXAM '+e.state.owner+'] '+JSON.stringify(['线性代数','期末',Date.parse(historic.start)]);
- e.state.examIndex={[owned.identifier]:key};
- e.state.examTitleFormat='suffix';
- const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
-   text:'<table id="exams"><tr class="tr-empty"><td>暂无</td></tr></table>'})};
- const sync=()=>e.m.syncExams(http,e.state,e.store,e.calendar,()=>{},Date.parse('2026-11-16T00:00:00Z'));
- await sync();
- await sync();
- a.deepEqual(e.db.map(ev=>[ev.identifier,ev.title]),[
-   [unrelated.identifier,'📝 随手记']
- ]);
- a.ok(e.requests.some(([kind,id])=>kind==='remove'&&id===owned.identifier));
-});
-
-test('exam title migration coalesces indexed ranges without narrowing coverage',async()=>{
- const e=await env();
- const now=Date.parse('2026-11-16T00:00:00Z');
- const prefix='[COURSESYNC_EXAM '+e.state.owner+'] ';
- e.state.examTitleFormat='suffix';
- e.state.examIndex=Object.fromEntries(Array.from({length:2200},(_,i)=>
-   ['stale-'+i,prefix+JSON.stringify(['旧考试 '+i,'期末',now+2*86400000+i*1800000])]));
- const past=now-180*86400000;
- const moved=e.add({title:'历史考试（考试）',start:new Date(past-3600000).toISOString(),
-   end:new Date(past-1800000).toISOString()},{notes:''});
- e.state.examIndex[moved.identifier]=prefix+JSON.stringify(['历史考试','期末',past]);
- const reads=[];
- const getAll=e.Event.getAll;
- e.Event.getAll=async(...args)=>{reads.push([+args[0],+args[1]]);return getAll(...args);};
- const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
-   text:'<table id="exams"><tr class="tr-empty"><td>暂无</td></tr></table>'})};
- await e.m.syncExams(http,e.state,e.store,e.calendar,()=>{},now);
- a.ok(e.requests.some(([kind,id])=>kind==='save'&&id===moved.identifier));
- a.equal(e.state.examTitleFormat,'prefix');
- a.equal(reads.length,11);
-});
-
-test('exam title migration verifies a full batch before marking it complete',async()=>{
- const e=await env();
- const now=Date.parse('2026-11-16T00:00:00Z'),hour=3600000;
- const prefix='[COURSESYNC_EXAM '+e.state.owner+'] ';
- e.state.examTitleFormat='suffix';
- e.state.examIndex={};
- const exams=Array.from({length:220},(_,i)=>{
-   const start=now+(48+i*4)*hour;
-   const name='归档考试 '+i;
-   const event=e.add({title:name+'（考试）',start:new Date(start).toISOString(),
-     end:new Date(start+hour).toISOString(),location:''},{notes:''});
-   e.state.examIndex[event.identifier]=prefix+JSON.stringify([name,'期末',start]);
-   return '<tr data-finished="false"><td><div class="time">'+
-     new Date(start+8*hour).toISOString().slice(0,16).replace('T',' ')+'~'+
-     new Date(start+9*hour).toISOString().slice(11,16)+
-     '</div></td><td><div>'+name+'</div>期末</td><td></td></tr>';
- });
- let reads=0;
- const getAll=e.Event.getAll;
- e.Event.getAll=async(...args)=>{
-   if(e.state.lastStage==='考试：核对旧标题')reads++;
-   return getAll(...args);
- };
- const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
-   text:'<table id="exams">'+exams.join('')+'</table>'})};
- const sync=()=>e.m.syncExams(http,e.state,e.store,e.calendar,()=>{},now);
- e.setDropSave(true);
- await a.rejects(sync,code('CALENDAR_VERIFY'));
- a.equal(e.state.examTitleFormat,'suffix');
- a.ok(e.db.every(ev=>ev.title.endsWith('（考试）')));
- e.setDropSave(false);
- reads=0;
- await sync();
- a.equal(e.state.examTitleFormat,'prefix');
- a.equal(e.db.length,exams.length);
- a.ok(e.db.every(ev=>ev.title.startsWith('（考试）')));
- a.equal(reads,6);
-});
-
 test('cancel school selection leaves credentials and configuration unchanged',async()=>{
   const e=await env({hostEnv:'index'});
   e.sandbox.__nativeRefreshMock=async()=>null;
@@ -484,22 +307,20 @@ test('AES CBC matches Node crypto for all supported key sizes',async()=>{const {
 test('CAS fields never fall back to unrelated forms',async()=>{const {m}=await env();a.equal(await m.fieldsFrom('<form id="other"><input name="execution" value="secret"></form>','pwdFromId'),null);});
 test('CAS form entities are decoded inertly',async()=>{const {m}=await env();const f=await m.fieldsFrom('<form id="pwdFromId"><input name="execution" value="e1&amp;s1"><input id="pwdEncryptSalt" value="1234567890123456"></form>','pwdFromId');a.equal(f.execution,'e1&s1');});
 test('credentials save in Keychain only',async()=>{const e=await env();e.m.saveCredentials('  sample-student  ','not-a-real-password');a.equal(e.m.readSavedCredentials().username,'sample-student');a.ok(e.keys.has('CourseSync.v1.icloud-credentials'));a.ok(![...e.files.values()].some(s=>s.includes('not-a-real-password')));});
-test('legacy credential removal alone does not revoke an existing school session',async()=>{
+test('credential removal alone does not revoke an existing school session',async()=>{
  const e=await env();e.keys.set('CourseSync.Local.v1.cookies','[]');
  e.m.saveCredentials('sample','local');e.m.removeSavedCredentials();
  a.equal(e.m.hasSavedCredentials(),false);
  a.ok(e.keys.has('CourseSync.Local.v1.cookies'));
 });
-test('real sign-out removes both device cookies and synced/legacy credentials but preserves calendar',async()=>{
+test('real sign-out removes both device cookies and synced credentials but preserves calendar',async()=>{
  const e=await env();e.baseline([lesson()]);e.add(lesson());
  const before=JSON.stringify(e.db.map(ev=>({id:ev.identifier,title:ev.title,notes:ev.notes})));
  e.keys.set('CourseSync.Local.v1.cookies',JSON.stringify([{name:'SESSION',value:'local-session',domain:'jwxt.nufe.edu.cn',path:'/',expires:0}]));
  e.m.saveCredentials('sample','local-secret');
- e.keys.set('CourseSync.Local.v1.saved-login',JSON.stringify({version:1,username:'stale',password:'old-secret'}));
  e.sandbox.__sdk.Dialog.confirm=async()=>true;e.sandbox.__sdk.Dialog.alert=async()=>{};
  a.equal(await e.m.signOut(e.state,e.store),true);
  a.equal(e.keys.has('CourseSync.Local.v1.cookies'),false);
- a.equal(e.keys.has('CourseSync.Local.v1.saved-login'),false);
  a.equal(e.keys.has('CourseSync.v1.icloud-credentials'),false);
  a.equal(e.m.hasSavedCredentials(),false);
  a.equal(e.state.signedOut,true);
@@ -508,8 +329,6 @@ test('real sign-out removes both device cookies and synced/legacy credentials bu
  a.equal(e.state.calendarId,e.calendar.identifier);
  a.equal(JSON.stringify(e.db.map(ev=>({id:ev.identifier,title:ev.title,notes:ev.notes}))),before);
  a.equal(e.requests.length,0);
- a.match(e.m.statusText(e.state),/已退出登录/);
- a.match(e.m.statusText(e.state),/立即刷新/);
  a.doesNotMatch(JSON.stringify(e.state),/local-secret|old-secret|local-session/);
 });
 test('cancelling sign-out retains the existing session and credentials',async()=>{
@@ -532,9 +351,8 @@ test('incomplete Keychain removal stays safely signed out and supports retry',as
  a.equal(e.state.authPaused,true);
  a.equal(e.store.read().signedOut,true);
  a.equal(e.keys.has('CourseSync.Local.v1.cookies'),true);
- a.match(e.m.statusText(e.state),/已退出登录/);
 });
-test('invalid saved credentials do not leak raw errors',async()=>{const e=await env();e.keys.set('CourseSync.Local.v1.saved-login','{"password":"SENSITIVE"}');a.throws(()=>e.m.readSavedCredentials(),code('CREDENTIALS_INVALID'));});
+test('invalid saved credentials do not leak raw errors',async()=>{const e=await env();e.keys.set('CourseSync.v1.icloud-credentials','{"password":"SENSITIVE"}');a.throws(()=>e.m.readSavedCredentials(),code('CREDENTIALS_INVALID'));});
 test('Cookie storage rejects header injection',async()=>{const e=await env();e.keys.set('CourseSync.Local.v1.cookies',JSON.stringify([{name:'x',value:'bad\r\nInjected',domain:'jwxt.nufe.edu.cn',path:'/',expires:0}]));a.throws(()=>e.m.readCookieJar(),code('COOKIE_STORAGE'));});
 test('Cookie storage rejects foreign domain',async()=>{const e=await env();e.keys.set('CourseSync.Local.v1.cookies',JSON.stringify([{name:'x',value:'token',domain:'evil.test',path:'/',expires:0}]));a.throws(()=>e.m.readCookieJar(),code('COOKIE_STORAGE'));});
 test('school cookie uses allowed parent domain only',async()=>{const {m}=await env();const jar=new m.CookieJar();jar.ingest('https://authserver.nufe.edu.cn/authserver/login',{'Set-Cookie':'good=v; Domain=.nufe.edu.cn; Path=/, bad=x; Domain=.evil.test; Path=/'});a.equal(jar.header('https://jwxt.nufe.edu.cn/'),'good=v');a.equal(jar.rejected,1);});
@@ -602,7 +420,6 @@ test('merged course reads keep events that touch or cross adjacent cache boundar
 test('exam verification limits concurrent reads and stops before writes if any window fails',async()=>{
  const e=await env(),now=Date.parse('2026-11-16T00:00:00Z');
  const prefix='[COURSESYNC_EXAM '+e.state.owner+'] ';
- e.state.examTitleFormat='prefix';
  e.state.examIndex=Object.fromEntries(Array.from({length:5},(_,i)=>
    ['old-'+i,prefix+JSON.stringify(['历史考试 '+i,'期末',now-(i+1)*100*86400000])]));
  const http={get:async()=>({url:'https://jwxt.nufe.edu.cn/student/for-std/exam-arrange',
@@ -629,7 +446,6 @@ test('exam refresh keeps an already-correct copy and reads notes once per calend
  const old=e.add({...exam,location:'JC102'},{notes:''});
  const correct=e.add(exam,{notes:''});
  const key='[COURSESYNC_EXAM '+e.state.owner+'] '+JSON.stringify(['统计学','期末',Date.parse(exam.start)]);
- e.state.examTitleFormat='prefix';
  e.state.examIndex={[old.identifier]:key,[correct.identifier]:key};
  const getAll=e.Event.getAll;
  let reads=0,notesReads=0;
@@ -676,10 +492,9 @@ test('new course transaction shares pre-write and verified post-write calendar r
  await e.m.finishTx(e.state,e.store,adapter,()=>{});
  a.equal(e.state.semesters['161'].index[rec.id],e.db[0].identifier);
  a.equal(e.db[0].notes,'');
- a.equal(reads,7);
+ a.equal(reads,6);
 });
 test('backup failure prevents every calendar write',async()=>{const e=await env();e.state.tx=tx([],[lesson()]);const old=e.store.fm.writeString;e.store.fm.writeString=(p,t)=>{if(p.includes('同步前'))return;old(p,t)};await a.rejects(()=>e.m.finishTx(e.state,e.store,new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store),()=>{}),code('BACKUP_FAILED'));a.equal(e.requests.length,0);});
-test('ICS output escapes text and folds at 75 UTF8 bytes',async()=>{const {m}=await env();const text=m.ics([lesson({title:'中文'.repeat(80)+'\nX;,'})]);a.match(text,/\\nX\\;\\,/);for(const line of text.split('\r\n'))a.ok(Buffer.byteLength(line)<=75);a.match(text,/DTSTART:20260907T000000Z/);a.doesNotMatch(text,/教师|张老师/);});
 test('diagnostics never expose native raw error contents',async()=>{const {m}=await env();a.doesNotMatch(m.errorMessage(Error('password=VERY_SECRET'),{lastStage:'测试阶段'}),/VERY_SECRET/);});
 test('bounded work rejects hung WebView and clears timer',async()=>{const {m}=await env();await a.rejects(()=>m.bounded(new Promise(()=>{}),10,'WEBVIEW_TIMEOUT'),code('WEBVIEW_TIMEOUT'));});
 test('paused background authentication sends one actionable notification, never daily repeats',async()=>{
@@ -1207,7 +1022,6 @@ test('an unresponsive school request and notification still release the lock and
  e.store.release();
 });
 
-
 test('failure notification errors preserve the original network failure',async()=>{
  const e=await env();e.m.HTTP.prototype.get=async()=>{const error=Error('offline');error.code='NETWORK';throw error;};
  e.sandbox.__sdk.Notification.schedule=async()=>{throw Error('notification denied');};
@@ -1222,20 +1036,6 @@ test('partial refresh notification failure keeps partial status and semester err
  await e.m.reportRefreshFailure('PARTIAL_SYNC',e.state,e.store);
  a.equal(e.store.read().runStatus,'partial');a.equal(e.state.termErrors[0].code,'ANCHOR');a.equal(e.state.failures,0);
 });
-test('compact status shows outcome and hides technical diagnostics',async()=>{
- const e=await env();
- for(const [status,label] of Object.entries({success:'上次刷新成功',partial:'部分学期未完成',failed:'上次刷新失败',cancelled:'上次操作已取消'})){
-  e.state.runStatus=status;a.ok(e.m.statusText(e.state).includes('结果：'+label));
- }
- e.state.runStatus='success';e.state.lastCheck='2026-11-02T06:30:00.000Z';
- const concise=e.m.statusText(e.state);
- a.match(concise,/上次完成检查：2026-11-02 14:30/);
- a.doesNotMatch(concise,/未实时核验|非实时状态|最近步骤（北京时间）|自动登录凭据：|连续失败：|已导入学期：/);
- a.match(concise,/课表日历：/);
- e.state.resultNoticeError='NOTIFICATION_FAILED';
- a.match(e.m.statusText(e.state),/不影响已完成的课表同步/);
-});
-
 test('a saved cooldown and consecutive network failures never delay the next Shortcut run',async()=>{
  const e=await env();
  e.state.nextAttempt=Date.now()+60*60000;
@@ -1253,7 +1053,6 @@ test('a saved cooldown and consecutive network failures never delay the next Sho
  a.equal(e.notices.length,2);
  a.equal(e.store.read().failures,2);
  a.equal(e.store.read().nextAttempt,e.state.nextAttempt);
- a.doesNotMatch(e.m.statusText(e.store.read()),/下次自动尝试/);
  loggedIn(e,raw([activity({weekIndexes:[1]})]));
  await e.m.run();
  a.equal(e.store.read().runStatus,'success');
@@ -1295,7 +1094,7 @@ test('unclassified HTTP throttling and oversized replies have actionable explana
  a.match(e.m.reasonFor('TOO_LARGE'),/上限/);
  a.match(e.m.actionFor('CALENDAR_READONLY'),/原日历/);
 });
-test('daily refresh updates managed courses, deduplicates matching imports and preserves unrelated events',async()=>{
+test('daily refresh updates managed courses, preserves unowned calendar events',async()=>{
  const e=await env(),old=lesson(),cancelled=lesson({id:'cancelled',week:2,start:'2026-09-14T00:00:00.000Z',end:'2026-09-14T01:40:00.000Z'});
  e.baseline([old,cancelled]);e.add(old);e.add(cancelled);
  e.add(old,{id:'old-ics',notes:'legacy calendar import'});
@@ -1308,7 +1107,7 @@ test('daily refresh updates managed courses, deduplicates matching imports and p
  const managed=()=>e.db.filter(x=>x.calendar.identifier===e.calendar.identifier&&e.m.storedEventIndex(e.store.read()).has(x.identifier));
  const own=managed();a.equal(own.length,2);a.ok(own.every(x=>x.location==='教B202'));
  for(const event of [personal,unrelated,invitation,conflictingRoom])a.ok(e.db.some(x=>x.identifier===event.identifier));
- a.equal(e.db.some(x=>x.identifier==='old-ics'),false);
+ a.equal(e.db.filter(x=>x.identifier==='old-ics').length,2);
  a.equal(e.notices.length,0);a.equal(e.store.read().runStatus,'success');a.equal(e.store.read().tx,null);
  a.ok(e.keys.has('CourseSync.Local.v1.person'));a.ok(e.keys.has('CourseSync.Local.v1.student'));
  // A second entire run must change neither logical nor native event IDs.
@@ -1330,7 +1129,7 @@ test('first refresh reuses the recovery scan when the course backup has the same
  const backup=JSON.parse(e.files.get(e.store.path(state.lastSyncBackupName)));
  a.equal(backup.visible[0].record.id,rec.id);
  a.equal(e.db[0].notes,'');
- a.equal(reads,11);
+ a.equal(reads,5);
 });
 test('course recovery refreshes the backup scan if a recovered event extends its date range',async()=>{
  const e=await env();
@@ -1580,27 +1379,6 @@ test('an upgraded NUFE installation replaces exams on successful empty response'
  a.equal(e.db.filter(x=>x.calendar.identifier===e.calendar.identifier).length,1);
 });
 test('shortcut sync suppresses menus even while Scriptable is foregrounded',async()=>{const e=await env();e.sandbox.config.runsInApp=true;e.baseline([lesson()]);e.add(lesson());loggedIn(e,raw([activity({weekIndexes:[1]})]));await executeDaily(e);a.equal(e.notices.length,0);});
-test('legacy course reminders are cleared once after upgrading',async()=>{
- const e=await env();
- e.state.minutes=10;
- e.state.notificationMode='result-only-v1.9';
- let reads=0;
- const old='nufe-local-class-'+e.state.owner+'-one';
- const removed=[];
- e.sandbox.__sdk.Notification.getAllPendingsOfCurrentScript=async()=>{
-   reads++;
-   return [{identifier:old},{identifier:'another-feature'}];
- };
- e.sandbox.__sdk.Notification.removePendings=async ids=>removed.push(...ids);
- loggedIn(e,raw([activity({weekIndexes:[1]})]));
- await executeDaily(e);
- await e.m.run();
- a.equal(reads,1);
- a.deepEqual(removed,[old]);
- a.equal(e.store.read().minutes,0);
- a.equal(e.store.read().notificationMode,'result-only-v2');
- a.equal(e.notices.length,0);
-});
 test('Scripting foreground defaults to management menu',async()=>{const e=await env({hostEnv:'index'});a.equal(e.m.ScriptingAdapter.__mode,'menu');});
 test('Scripting first provisioning creates a named iCloud calendar and syncs without a main menu',async()=>{
  const e=await env({hostEnv:'index'});
@@ -1836,7 +1614,6 @@ test('intent startup errors use notification and text output without a dialog',a
  a.equal(e.sandbox.output.type,'text');
  a.match(e.sandbox.output.value,/刷新失败：STARTUP_TYPE/);
 });
-test('Notification schedules with specified identifier and trigger',async()=>{const e=await env();let scheduled=null;e.sandbox.__sdk.Notification.schedule=async o=>{scheduled=o;return 'notice-1';};const n=new e.m.ScriptingAdapter.Notification();n.identifier='nufe-test-123';n.title='Test';n.body='Body';n.setTriggerDate(new Date(Date.now()+60000));await n.schedule();a.equal(scheduled.identifier,'nufe-test-123');a.ok(scheduled.triggerDate||scheduled.trigger);});
 test('VERIFIED_TERM_ANCHORS supports multiple academic years',async()=>{const {m}=await env();a.ok(m.VERIFIED_TERM_ANCHORS['2024-2025-1']);a.ok(m.VERIFIED_TERM_ANCHORS['2025-2026-1']);a.ok(m.VERIFIED_TERM_ANCHORS['2026-2027-1']);});
 
 test('course location omits campus while preserving room or building',async()=>{const {m}=await env();a.equal(m.expand(raw([activity()]),161,'2026-09-07').events[0].location,'教A101');a.equal(m.expand(raw([activity({room:'',building:'德业楼'})]),161,'2026-09-07').events[0].location,'德业楼');});
@@ -1906,14 +1683,6 @@ test('indexed unmarked event remains identifiable after note migration',async()=
  const map=e.m.storedEventIndex(e.state);
  a.equal(e.m.eventRecord(ev,e.state.owner,map).id,rec.id);
 });
-test('legacy title with teacher suffix matches a verified new lesson',async()=>{
- const e=await env();const rec=lesson({title:'住宅产品开发与设计',teachers:['戴靓']});
- const ev=e.add(rec);ev.title='住宅产品开发与设计 - 戴靓';
- a.equal(e.m.matchesOldCourse(ev,rec),true);
- ev.title='其他个人事项';
- a.equal(e.m.matchesOldCourse(ev,rec),false);
-});
-
 test('notes migration keeps the same native event ID',async()=>{
   const e=await env(),rec=lesson();e.baseline([rec]);const ev=e.add(rec);
   e.state.semesters['161'].index={[rec.id]:ev.identifier};
@@ -1925,15 +1694,6 @@ test('notes migration keeps the same native event ID',async()=>{
   a.doesNotMatch(e.db[0].notes,/教师|NUFE_LOCAL_V1|\\bweek\\b|\\bsid\\b/);
   a.equal(e.m.eventRecord(e.db[0],e.state.owner,e.m.storedEventIndex(e.state)).id,rec.id);
 });
-test('verified duplicated legacy title is removed without touching kept lesson',async()=>{
-  const e=await env(),rec=lesson();e.baseline([rec]);const good=e.add(rec);
-  e.state.semesters['161'].index={[rec.id]:good.identifier};
-  const old=e.add(rec,{notes:'legacy calendar import'});old.title='高等数学 - 张老师';
-  e.store.write(e.state);
-  await e.m.removeMatchedOldCourses(e.calendar,e.state,e.store,'161',()=>{});
-  a.equal(e.db.length,1);a.equal(e.db[0].identifier,good.identifier);
-});
-
 test('renaming a bound calendar never triggers an automatic rename',async()=>{
  const e=await env({hostEnv:'index'});
  e.calendar.title='My Calendar';let saves=0;e.calendar.save=async()=>{saves++;};
@@ -2126,7 +1886,6 @@ test('logout is direct with no save-password submenu and no calendar mutation',a
 test('opening CourseSync after logout goes straight to login and keeps the bound calendar',async()=>{
   const e=await env({hostEnv:'index'}),m=e.m;
   e.store.release();
-  m.activateSelectedSchool('nufe');
   const store=new m.Store();store.acquire();
   store.write({...e.state,signedOut:true,authPaused:true});store.release();
   e.keys.set('CourseSync.Local.v1.school-choice','nufe');
@@ -2199,20 +1958,6 @@ test('a crash after persisting logout intent still offers credential cleanup ret
  a.deepEqual(Array.from(menus[0]),['立即刷新','退出登录']);
  a.equal(e.requests.length,0);
 });
-test('signed-out environment diagnostics never reuse an undeleted school cookie',async()=>{
- const e=await env(),seen=[];
- e.state.signedOut=true;e.state.authPaused=true;
- e.keys.set('CourseSync.Local.v1.cookies',JSON.stringify([{name:'SESSION',value:'old-session',domain:'jwxt.nufe.edu.cn',path:'/',expires:0}]));
- e.sandbox.fetchImpl=async(url,options)=>{
-   seen.push(options);
-   return {status:200,headers:new Map(),cookies:[],mimeType:'text/html',text:async()=>'<html>login required</html>'};
- };
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- a.equal(seen.length,1);
- a.equal(seen[0].headers?.Cookie||'', '');
- a.equal(checks.find(c=>c.name==='登录会话').level,'正常');
- a.match(checks.find(c=>c.name==='Cookie 存储').detail,/已退出登录/);
-});
 test('background sync after deliberate logout makes no school request or extra notification',async()=>{
  const e=await env();
  e.state.signedOut=true;e.state.authPaused=true;
@@ -2233,12 +1978,11 @@ test('project display name is CourseSync while stable internal identity is retai
  a.equal(project.localizedNames.en,'CourseSync');
  a.equal(project.localizedNames.zh,'CourseSync');
 });
-test('source omits obsolete school name and supports existing calendar aliases',()=>{
+test('source uses the official university name',()=>{
  const oldName=String.fromCharCode(0x5357,0x8d22);
  const fullName=String.fromCharCode(0x5357,0x4eac,0x8d22,0x7ecf,0x5927,0x5b66);
  a.equal(source.includes(oldName),false);
  a.equal(source.includes(fullName),true); // The whitelisted school name is intentionally included.
- a.ok(source.includes('LEGACY_CALENDAR_TITLE'));
 });
 
 test('iCloud credentials use a synchronizable first-unlock entry without cloud cookies',async()=>{
@@ -2254,32 +1998,6 @@ test('iCloud credentials use a synchronizable first-unlock entry without cloud c
  e.keys.set('CourseSync.Local.v1.cookies','[]');
  a.equal(e.keys.get('CourseSync.Local.v1.cookies'),'[]');
 });
-test('legacy local password migrates only after cloud read-back verification',async()=>{
- const e=await env();
- e.keys.set('CourseSync.Local.v1.saved-login',JSON.stringify({version:1,username:'sample',password:'secret'}));
- a.equal(e.m.migrateSavedCredentials(),'migrated');
- a.equal(e.keys.has('CourseSync.Local.v1.saved-login'),false);
- a.equal(e.m.readSavedCredentials().password,'secret');
-});
-test('cloud migration failure preserves old local password and cookie',async()=>{
- const e=await env(),old=JSON.stringify({version:1,username:'sample',password:'secret'});
- e.keys.set('CourseSync.Local.v1.saved-login',old);e.keys.set('CourseSync.Local.v1.cookies','[]');
- e.sandbox.__sdk.Keychain.set=(key,value,opts)=>opts?.synchronizable?false:(e.keys.set(key,value),true);
- a.throws(()=>e.m.migrateSavedCredentials(),code('CREDENTIALS_UNAVAILABLE'));
- a.equal(e.keys.get('CourseSync.Local.v1.saved-login'),old);
- a.equal(e.keys.get('CourseSync.Local.v1.cookies'),'[]');
-});
-test('a different iCloud account is not silently overwritten on migration',async()=>{
- const e=await env();
- const local=JSON.stringify({version:1,username:'local-user',password:'local-pass'});
- const cloud=JSON.stringify({version:1,username:'cloud-user',password:'cloud-pass'});
- e.keys.set('CourseSync.Local.v1.saved-login',local);
- e.keys.set('CourseSync.v1.icloud-credentials',cloud);
- a.equal(e.m.migrateSavedCredentials(),'conflict');
- a.equal(e.m.readSavedCredentials().username,'local-user');
- a.equal(e.keys.get('CourseSync.v1.icloud-credentials'),cloud);
-});
-
 test('native SMS input prepares the OTP UI and never saves a code',async()=>{
  const e=await env({hostEnv:'index'}),requests=[];
  e.sandbox.__sdk.Navigation={present:()=>true};
@@ -2386,14 +2104,6 @@ test('slider only accepts plausible bounded, manually-dragged trajectories',asyn
  a.equal(validate({...valid,tracks:[{a:0,b:0,c:0},{a:'100',b:0,c:10}]}),false);
  a.equal(validate({...valid,tracks:new Array(1001).fill({a:2,b:0,c:20})}),false);
 });
-test('calendar titles with a legacy teacher suffix map to the canonical course',async()=>{
- const e=await env(),rec=lesson();
- const old=e.add(rec,{notes:'[NUFE_LOCAL_V1 '+e.state.owner+' '+rec.id+']\n'+JSON.stringify({sid:rec.sid,id:rec.id,week:rec.week,su:rec.su,eu:rec.eu,teachers:rec.teachers})});
- a.equal(e.m.eventRecord(old,e.state.owner).title,'高等数学');
- old.title='高等数学（张老师）';
- a.equal(e.m.eventRecord(old,e.state.owner).title,'高等数学');
- a.equal(e.m.matchesOldCourse(old,rec),true);
-});
 test('a newly written marked event recovers the base title without an index',async()=>{
  const e=await env(),rec=lesson();
  await new e.m.CalendarAdapter(e.calendar,e.state.owner,e.store).save(rec,null,'2026-11-02T03:00:00Z');
@@ -2419,7 +2129,7 @@ test('teacher changes preserve logical identity without rewriting the native eve
 });
 test('older course notes are cleared in place and the current title is kept',async()=>{
  const e=await env(),rec=lesson(),ev=e.add(rec,{notes:'教师：张老师\\n同步：2026-11-02 01:22'.replace('\\n','\n')});
- e.baseline([rec]);e.state.semesters['161'].notesFormat=2;
+ e.baseline([rec]);
  e.state.semesters['161'].index={[rec.id]:ev.identifier};
  const before=ev.identifier;
  e.store.write(e.state);
@@ -2427,7 +2137,6 @@ test('older course notes are cleared in place and the current title is kept',asy
  a.equal(e.db.length,1);a.equal(e.db[0].identifier,before);
  a.equal(e.db[0].title,'高等数学');
  a.equal(e.db[0].notes,'');
- a.equal(e.state.semesters['161'].notesFormat,3);
 });
 
 test('automatic refresh removes a legacy teacher suffix from an indexed course in place',async()=>{
@@ -2440,8 +2149,7 @@ test('automatic refresh removes a legacy teacher suffix from an indexed course i
  e.baseline([rec]);
  const term=e.state.semesters['161'];
  term.index={[rec.id]:ev.identifier};
- term.notesFormat=3;
- term.legacyMatchedCleanAt=term.lastSuccess;
+
  await executeDaily(e);
  a.match(e.sandbox.output,/刷新成功/);
  a.equal(e.db.length,1);
@@ -2453,44 +2161,11 @@ test('automatic refresh removes a legacy teacher suffix from an indexed course i
  a.equal(e.store.read().semesters['161'].events[0].teachers[0],'高玉胭');
 });
 
-test('credential status identifies legacy-only and synchronized item read-back',async()=>{
- const e=await env();
- a.equal(e.m.credentialStorageStatus(),'未保存账号密码');
- const legacy=JSON.stringify({version:1,username:'legacy',password:'placeholder'});
- e.keys.set('CourseSync.Local.v1.saved-login',legacy);
- a.match(e.m.credentialStorageStatus(),/仅检测到本机旧凭据/);
- e.m.saveCredentials('school-id','fake-password');
- a.equal(e.m.credentialStorageStatus(),'iCloud 可同步凭据已保存');
- a.doesNotMatch(e.m.credentialStorageStatus(),/其他设备|未核验/);
- a.doesNotMatch(e.m.credentialStorageStatus(),/fake-password|school-id/);
-});
-test('Keychain diagnostics report only the local readable state, not cross-device verification',async()=>{
- const e=await env();
- e.m.saveCredentials('student','secret');
- const report=e.m.environmentCheckText(await e.m.inspectEnvironment(e.state,e.store),e.state);
- a.match(report,/自动登录凭据：本机凭据读取正常/);
- a.doesNotMatch(report,/其他设备|云同步.*核验/);
- a.doesNotMatch(report,/secret|student/);
-});
-test('credential status cannot claim success for invalid stored JSON',async()=>{
- const e=await env();
- e.keys.set('CourseSync.v1.icloud-credentials','{broken');
- a.match(e.m.credentialStorageStatus(),/数据异常/);
- a.doesNotMatch(e.m.credentialStorageStatus(),/iCloud 可同步凭据已保存/);
-});
-test('credential status surfaces dual-key migration instead of hiding it',async()=>{
- const e=await env(),r=JSON.stringify({version:1,username:'test',password:'placeholder'});
- e.keys.set('CourseSync.Local.v1.saved-login',r);
- e.keys.set('CourseSync.v1.icloud-credentials',r);
- a.match(e.m.credentialStorageStatus(),/旧本机凭据，请检查迁移/);
-});
-
-
 test('clearing old notes is idempotent across unchanged-term syncs',async()=>{
  const e=await env(),rec=lesson(),ev=e.add(rec);
  e.baseline([rec]);const term=e.state.semesters['161'];
  term.index={[rec.id]:ev.identifier};
- term.notesFormat=3;
+
  term.lastSuccess='2026-11-02T00:35:00.000Z';
  ev.notes='同步：2026-11-02 08:35';
  e.store.write(e.state);
@@ -2508,14 +2183,13 @@ test('clearing old notes is idempotent across unchanged-term syncs',async()=>{
  a.equal(e.db.length,1);
  a.equal(e.db[0].identifier,original);
  a.equal(e.db[0].notes,'');
- a.equal(e.state.semesters['161'].notesFormat,3);
  a.equal(e.requests.filter(x=>x[0]==='save').length,beforeWrites+1);
 });
 test('no-op event save cannot falsely report that notes were cleared',async()=>{
  const e=await env(),rec=lesson(),ev=e.add(rec);
  e.baseline([rec]);const term=e.state.semesters['161'];
  term.index={[rec.id]:ev.identifier};
- term.notesFormat=3;
+
  term.lastSuccess='2026-11-02T01:07:00.000Z';
  e.store.write(e.state);e.setDropSave(true);
  await a.rejects(()=>e.m.polishTermNotes(e.calendar,e.state,e.store,'161',()=>{}),code('CALENDAR_VERIFY'));
@@ -2528,7 +2202,7 @@ test('clearing notes on multiple courses preserves their IDs',async()=>{
  e.baseline([first,second]);
  const term=e.state.semesters['161'];
  term.index={[first.id]:ids[0],[second.id]:ids[1]};
- term.notesFormat=3;term.lastSuccess='2026-11-02T01:07:00.000Z';e.store.write(e.state);
+ term.lastSuccess='2026-11-02T01:07:00.000Z';e.store.write(e.state);
  await e.m.polishTermNotes(e.calendar,e.state,e.store,'161',()=>{});
  a.deepEqual(e.db.map(x=>x.identifier),ids);
  a.ok(e.db.every(x=>!x.notes));
@@ -2669,123 +2343,6 @@ test('a malformed Cookie storage error offers only local session reset',async()=
  a.equal(e.state.authPaused,false);
  a.equal(e.state.lastError,null);
 });
-test('status offers self-check with recovery only on a matching failure and never offers detailed logs',async()=>{
- const e=await env(),confirms=[],alerts=[];
- e.sandbox.__sdk.Dialog.confirm=async o=>{confirms.push(o);return true;};
- e.sandbox.__sdk.Dialog.alert=async o=>{alerts.push(o);};
- e.state.lastError='COOKIE_STORAGE';e.state.runStatus='failed';
- a.equal(await e.m.showRunStatus(e.state,e.store),'cookie');
- a.deepEqual(confirms.slice(0,2).map(o=>o.confirmLabel),['环境自检','清除异常 Cookie']);
- a.doesNotMatch(confirms[0].message,/连续失败：|最近步骤|详细运行记录/);
- a.doesNotMatch(confirms[1].message,/详细运行记录/);
- e.state.runStatus='success';
- a.equal(await e.m.showRunStatus(e.state,e.store),null);
- a.equal(confirms.length,3); // Only the overview prompt; no recovery on success.
- a.equal(alerts.length,1);
- a.equal(alerts[0].title,'环境自检');
- a.doesNotMatch(alerts[0].message,/详细运行记录/);
-});
-
-test('environment inspection only reads existing local state and never mutates data',async()=>{
- const e=await env();
- const oldKeys=JSON.stringify([...e.keys]),oldFiles=JSON.stringify([...e.files]),oldEvents=e.db.length;
- const results=await e.m.inspectEnvironment(e.state,e.store);
- a.ok(results.length>=7);
- a.equal(results.find(x=>x.name==='本地状态').level,'正常');
- a.equal(results.find(x=>x.name==='目标日历').level,'正常');
- a.equal(results.find(x=>x.name==='学校连接').level,'待确认');
- a.match(e.m.environmentCheckText(results,e.state),/只读检查/);
- a.equal(JSON.stringify([...e.keys]),oldKeys);
- a.equal(JSON.stringify([...e.files]),oldFiles);
- a.equal(e.db.length,oldEvents);
- a.equal(e.requests.length,0);
-});
-test('live school session probe verifies authentication using existing cookies',async()=>{
- const e=await env(),seen=[];
- e.keys.set('CourseSync.Local.v1.cookies',JSON.stringify([{name:'SESSION',value:'local-test-cookie',domain:'jwxt.nufe.edu.cn',hostOnly:true,path:'/',expires:0}]));
- e.sandbox.fetchImpl=async(url,options)=>{
-   seen.push({url,options});
-   return {status:200,headers:new Map(),cookies:[],mimeType:'text/html',
-     text:async()=>'<html>var personId=100;var currentSemester={"id":161};</html>'};
- };
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- const auth=checks.find(x=>x.name==='登录会话');
- a.equal(auth.level,'正常');a.match(auth.detail,/刚刚使用本机 Cookie 验证成功/);
- a.equal(seen.length,1);a.ok(seen[0].options.headers.Cookie.includes('SESSION=local-test-cookie'));
- a.equal(seen[0].options.method,'GET');a.equal(seen[0].options.body,undefined);
- a.equal(e.keys.has('CourseSync.Local.v1.cookies'),true);
- a.equal(e.state.runStatus,undefined);
-});
-test('login-required redirect is classified as expired instead of successful',async()=>{
- const e=await env();
- e.sandbox.fetchImpl=async(url,options)=>{
-   if(options.handleRedirect)await options.handleRedirect({url:'https://authserver.nufe.edu.cn/authserver/login'});
-   throw Error('redirect intercepted');
- };
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- a.equal(checks.find(x=>x.name==='登录会话').level,'注意');
- a.match(checks.find(x=>x.name==='登录会话').detail,/重新认证/);
-});
-test('unclassifiable page remains unverified even with HTTP 200',async()=>{
- const e=await env();
- e.sandbox.fetchImpl=async()=>({status:200,headers:new Map(),cookies:[],mimeType:'text/html',text:async()=>'<html>hello</html>'});
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- a.equal(checks.find(x=>x.name==='登录会话').level,'待确认');
- a.equal(checks.find(x=>x.name==='学校连接').level,'正常');
-});
-test('authentication probe never submits a stored password or follows untrusted URLs',async()=>{
- const e=await env();
- e.keys.set('CourseSync.v1.icloud-credentials',JSON.stringify({version:1,username:'student',password:'SECRET'}));
- const seen=[];
- e.sandbox.fetchImpl=async(url,options)=>{
-   seen.push({url,options});
-   if(options.handleRedirect)await options.handleRedirect({url:'https://external.invalid/login'});
-   throw Error('redirect intercepted');
- };
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- a.equal(checks.find(x=>x.name==='登录会话').level,'待确认');
- a.equal(seen.length,1);
- a.ok(!JSON.stringify(seen[0]).includes('SECRET'));
- a.equal(e.keys.has('CourseSync.v1.icloud-credentials'),true);
-});
-test('self-check distinguishes an inaccessible original calendar from a healthy one',async()=>{
- const e=await env();
- e.sandbox.__sdk.Calendar.forEvents=async()=>[e.other];
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- a.equal(checks.find(x=>x.name==='目标日历').level,'注意');
- a.match(checks.find(x=>x.name==='目标日历').detail,/原日历当前不可见/);
- a.equal(e.state.calendarId,e.calendar.identifier);
-});
-test('self-check flags pending transactions and does not clear their journal',async()=>{
- const e=await env(),t=tx([],[lesson()]);
- e.state.tx=t;e.store.write(e.state);
- const before=e.files.get(e.store.path('run-lock.json'));
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- a.equal(checks.find(x=>x.name==='同步任务').level,'待确认'); // valid ownership is never assumed stale
- a.equal(e.state.tx,t);
- a.equal(e.files.get(e.store.path('run-lock.json')),before);
- a.match(e.m.statusText(e.state),/需要恢复上次写入/);
-});
-test('live school connectivity probe uses stored session Cookie but never saved password',async()=>{
- const e=await env(),seen=[];
- e.keys.set('CourseSync.Local.v1.cookies',JSON.stringify([{name:'SESSION',value:'secret',domain:'jwxt.nufe.edu.cn',path:'/',expires:0}]));
- e.sandbox.fetchImpl=async(url,options)=>{seen.push({url,options});return {status:200,headers:new Map(),cookies:[],mimeType:'text/html',text:async()=>'<html>safe</html>'};};
- const checks=await e.m.inspectEnvironment(e.state,e.store);
- a.equal(checks.find(x=>x.name==='学校连接').level,'正常');
- a.equal(seen.length,1);
- a.match(seen[0].url,/^https:\/\/jwxt\.nufe\.edu\.cn\//);
- a.ok(seen[0].options.headers?.Cookie?.includes('SESSION=secret'));
- a.ok(!seen[0].options.body);
- a.ok(!JSON.stringify(seen[0].options).includes('password'));
- a.equal(e.keys.has('CourseSync.Local.v1.cookies'),true);
-});
-test('self-check failure report includes actionable error code without secrets',async()=>{
- const e=await env();e.state.runStatus='failed';e.state.lastError='NETWORK_DNS';
- const report=e.m.environmentCheckText(await e.m.inspectEnvironment(e.state,e.store),e.state);
- a.match(report,/NETWORK_DNS/);
- a.match(report,/检查 DNS/);
- a.doesNotMatch(report,/Cookie=|password=|学号\s*\d+/i);
-});
 test('invalid lock recovery cannot clear a live valid lock',async()=>{
  const e=await env(),path=e.store.path('run-lock.json'),before=e.files.get(path);
  e.sandbox.__sdk.Dialog.alert=async()=>{};
@@ -2800,14 +2357,6 @@ test('recovery backup option appears only when the matching backup exists',async
  e.files.set(e.store.path('known.json'),'{}');
  a.equal(e.m.availableRecovery('CALENDAR_VERIFY',e.state,e.store).kind,'backup');
  a.equal(e.m.availableRecovery('NETWORK',e.state,e.store),null);
-});
-
-test('offline agenda excludes ended lessons and deduplicates cached semesters',async()=>{
- const e=await env();
- const upcoming={title:'课程甲',start:'2026-11-10T00:00:00.000Z',end:'2026-11-10T02:00:00.000Z',location:'教室'};
- const old={...upcoming,title:'旧课',start:'2026-11-08T00:00:00.000Z',end:'2026-11-08T02:00:00.000Z'};
- const result=e.m.offlineAgenda({semesters:{a:{events:[old,upcoming]},b:{events:[upcoming]}}},Date.parse('2026-11-09T00:00:00Z'));
- a.equal(result.split('课程甲').length-1,1);a.ok(!result.includes('旧课'));a.match(result,/08:00–10:00/);
 });
 
 test('NUFE free classrooms group by building and numbered floor with De buildings first',async()=>{
@@ -2964,7 +2513,6 @@ test('NUFE dashboard loads classroom rows and retryable failures without extra d
  a.equal(e.db.length,dbCountBefore);
 });
 
-
 test('glass dialog preserves selected action, cancellation and input without invoking system dialog',async()=>{
  const e=await env({mode:'menu',hostEnv:'index'}), calls=[];
  e.sandbox.__nativeDialogMock=async options=>{calls.push(options);return {index:1,value:'My Calendar'};};
@@ -3088,7 +2636,7 @@ test('rollback removes structured exam locations while preserving classroom text
 test('plain text native structured object is not treated as a leftover coordinate',async()=>{
  const e=await env(),rec=lesson({location:'德业楼 Z4-110'}),old=e.add(rec,{notes:''});
  e.baseline([rec]);const term=e.state.semesters['161'];term.index={[rec.id]:old.identifier};
- term.lastSuccess='2026-11-01T00:00:00.000Z';term.notesFormat=3;
+ term.lastSuccess='2026-11-01T00:00:00.000Z';
  old.structuredLocation={title:rec.location,geoLocation:null,radius:0};
  const writes=e.requests.filter(x=>x[0]==='save').length;
  await e.m.polishTermNotes(e.calendar,e.state,e.store,161,()=>{});

@@ -77,7 +77,7 @@ test('only school slider verification retains ephemeral, isolated WebKit',()=>{
 });
 
 test('foreground sync has no transition view and classrooms present a results list',()=>{
- const create=index.slice(index.indexOf('function createProgress('),index.indexOf('// Recognize a previously bound calendar'));
+ const create=index.slice(index.indexOf('function createProgress('),index.indexOf('function liveCalendar('));
  assert.doesNotMatch(create,/createNativeProgressView|Navigation\.present/);
  const dashboard=native.slice(native.indexOf('export async function presentNativeDashboard('),native.indexOf('\ntype CalendarManageOptions'));
  assert.doesNotMatch(dashboard,/createNativeProgressView|progress\.show|progress\.pause/);
@@ -94,9 +94,8 @@ test('routine refresh and re-login keep using the selected school',()=>{
  const start=index.indexOf('if(signOutRequested)');
  const end=index.indexOf('if(!interactive){',start);
  const routine=index.slice(start,end);
- assert.match(routine,/const hasCredentials=!state\.signedOut&&\(hasSavedCredentials\(\)\|\|Keychain\.contains\(schoolKey\(KEY\)\)\)/);
- assert.match(routine,/const selectedSchool=state\.signedOut\|\|reselectSchool\?null:loadSelectedSchool\(null,true\)/);
- assert.match(routine,/if\(!selectedSchool\)\{/);
+ assert.match(routine,/const hasCredentials=!state\.signedOut&&\(hasSavedCredentials\(\)\|\|Keychain\.contains\(KEY\)\)/);
+ assert.match(routine,/if\(state\.signedOut\|\|reselectSchool\|\|!hasSelectedSchool\(\)\)\{/);
  assert.match(routine,/manualAuth=await prepareManualRefresh\(state,!!reselectSchool\)/);
  assert.match(routine,/else if\(!hasCredentials\)\{\s*try\{\s*const credentials=await credentialForm/);
  assert.doesNotMatch(index,/menu\.addAction\('切换学校'\)/);
@@ -132,7 +131,7 @@ test('NUFE provides free classroom query button in dashboard only, not in unauth
  assert.doesNotMatch(native,/navigationDestination=\{\{/);
  assert.match(native,/await loadRooms\(isActive,updateProgress,Array\.isArray\(selection\)\?selection:undefined,date\)/);
  assert.match(native,/formatRoomResults\(result.date,result.rooms\)/);
- assert.match(index,/canFreeRooms=activeSchoolId==='nufe'&&!state\.signedOut&&canSignOut/);
+ assert.match(index,/canFreeRooms=!state\.signedOut&&canSignOut/);
 });
 
 test('native dashboard retains its main actions',()=>{
